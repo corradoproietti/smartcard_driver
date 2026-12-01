@@ -98,6 +98,10 @@ type FnConnect = unsafe extern "C" fn(
 
 type FnDisconnect = unsafe extern "C" fn(h_card: c_ulong, dw_disposition: c_ulong) -> c_ulong;
 
+type FnBeginTransaction = unsafe extern "C" fn(h_card: c_ulong) -> c_ulong;
+
+type FnEndTransaction = unsafe extern "C" fn(h_card: c_ulong, dw_disposition: c_ulong) -> c_ulong;
+
 type FnTransmit = unsafe extern "C" fn(
     h_card: c_ulong,
     pio_send_pci: *const ScardIoRequest,
@@ -125,6 +129,8 @@ struct PcscLib {
     scard_list_readers: FnListReaders,
     scard_connect: FnConnect,
     scard_disconnect: FnDisconnect,
+    scard_begin_transaction: FnBeginTransaction,
+    scard_end_transaction: FnEndTransaction,
     scard_transmit: FnTransmit,
     scard_status: FnStatus,
 }
@@ -175,6 +181,8 @@ impl PcscLib {
                 scard_list_readers: load_sym(handle, "SCardListReaders")?,
                 scard_connect: load_sym(handle, "SCardConnect")?,
                 scard_disconnect: load_sym(handle, "SCardDisconnect")?,
+                scard_begin_transaction: load_sym(handle, "SCardBeginTransaction")?,
+                scard_end_transaction: load_sym(handle, "SCardEndTransaction")?,
                 scard_transmit: load_sym(handle, "SCardTransmit")?,
                 scard_status: load_sym(handle, "SCardStatus")?,
             })
@@ -309,6 +317,9 @@ impl PcscContext {
             warn!("SCardConnect a '{}' fallito con codice: 0x{:08X}", reader_name, res);
             return Err(PcscError::ConnectFailed(res));
         }
+
+        // Acquisisce la transazione PC/SC esclusiva per evitare interferenze tra processi concorrenti
+        let _ = unsafe { (lib.scard_begin_transaction)(card_handle) };
 
         let proto_str = match active_proto {
             SCARD_PROTOCOL_T0 => "T=0",
@@ -512,11 +523,12 @@ impl CardConnection {
     }
 
     pub fn select_path_from_mf(&self, path: &[u8]) -> Result<ResponseApdu, PcscError> {
+        let sel_mf = CommandApdu::new(0x00, 0xA4, 0x00, 0x00).with_data(&[0x3F, 0x00]);
+        let mf_resp = self.transmit(&sel_mf)?;
         if path.is_empty() {
-            let sel_mf = CommandApdu::new(0x00, 0xA4, 0x00, 0x00).with_data(&[0x3F, 0x00]);
-            return self.transmit(&sel_mf);
+            return Ok(mf_resp);
         }
-        let apdu = CommandApdu::select_path_from_mf(path);
+        let apdu = CommandApdu::select_path_from_mf(path).with_le(256);
         self.transmit(&apdu)
     }
 
@@ -566,6 +578,7 @@ impl Drop for CardConnection {
     fn drop(&mut self) {
         if let Ok(lib) = get_pcsc() {
             unsafe {
+                let _ = (lib.scard_end_transaction)(self.card_handle, SCARD_LEAVE_CARD);
                 (lib.scard_disconnect)(self.card_handle, SCARD_LEAVE_CARD);
             }
         }

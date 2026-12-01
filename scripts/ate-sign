@@ -1,0 +1,118 @@
+#!/bin/bash
+set -e
+
+# ==============================================================================
+# Utility di Firma Digitale PKCS#11 - Smart Card ATe
+# Firma documenti con Smart Card Modello ATe (IDEMIA COSMO v9 & CNS)
+# ==============================================================================
+
+MODULE="/usr/local/lib/pkcs11/libate_pkcs11.so"
+
+usage() {
+    echo "Uso: $(basename "$0") [OPZIONI] <file_da_firmare> [file_firma_output.sig]"
+    echo ""
+    echo "Opzioni:"
+    echo "  -g, --gui       Richiedi i PIN tramite finestra grafica (Zenity)"
+    echo "  -h, --help      Mostra questo messaggio di aiuto"
+    echo ""
+    echo "Esempi:"
+    echo "  $(basename "$0") documento.pdf"
+    echo "  $(basename "$0") --gui documento.pdf"
+    echo "  $(basename "$0") documento.txt firma.sig"
+    exit 0
+}
+
+USE_GUI=0
+POSITIONAL=()
+
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        -g|--gui)
+            USE_GUI=1
+            shift
+            ;;
+        -h|--help)
+            usage
+            ;;
+        *)
+            POSITIONAL+=("$1")
+            shift
+            ;;
+    esac
+done
+
+if [ ${#POSITIONAL[@]} -lt 1 ]; then
+    usage
+fi
+
+INPUT_FILE="${POSITIONAL[0]}"
+OUTPUT_FILE="${POSITIONAL[1]:-${INPUT_FILE}.sig}"
+
+if [ ! -f "$INPUT_FILE" ]; then
+    echo "❌ Errore: File '$INPUT_FILE' non trovato."
+    exit 1
+fi
+
+if [ ! -f "$MODULE" ]; then
+    echo "❌ Errore: Modulo PKCS#11 non trovato in $MODULE"
+    exit 1
+fi
+
+echo "============================================================"
+echo "  FIRMA DIGITALE PKCS#11 - SMART CARD ATe"
+echo "============================================================"
+echo "📄 File da firmare : $INPUT_FILE"
+echo "✍️  Firma di output : $OUTPUT_FILE"
+echo "============================================================"
+
+if [ "$USE_GUI" -eq 1 ]; then
+    if ! command -v zenity &> /dev/null; then
+        echo "⚠️  Zenity non trovato, fallback su modalità terminale..."
+        USE_GUI=0
+    fi
+fi
+
+if [ "$USE_GUI" -eq 1 ]; then
+    echo "🖥️  Richiesta PIN tramite interfaccia grafica..."
+    PIN_CARTA=$(zenity --password --title="PIN Carta (CNS) - Smart Card ATe" 2>/dev/null)
+    if [ -z "$PIN_CARTA" ]; then
+        echo "❌ Operazione annullata dall'utente."
+        exit 1
+    fi
+
+    PIN_FIRMA=$(zenity --password --title="PIN Firma Digitale - Smart Card ATe" 2>/dev/null)
+    if [ -z "$PIN_FIRMA" ]; then
+        echo "❌ Operazione annullata dall'utente."
+        exit 1
+    fi
+
+    ATE_CARD_PIN="$PIN_CARTA" ATE_SIGN_PIN="$PIN_FIRMA" pkcs11-tool --module "$MODULE" \
+        --login --pin ENV \
+        --sign --label "Firma Qualificata" \
+        -m SHA256-RSA-PKCS \
+        --input-file "$INPUT_FILE" \
+        --output-file "$OUTPUT_FILE"
+    unset PIN_CARTA PIN_FIRMA
+else
+    echo "⌨️  Inserisci i PIN quando richiesto:"
+    echo "   1. User PIN             -> Inserisci il PIN CARTA (CNS)"
+    echo "   2. Context specific PIN -> Inserisci il PIN FIRMA DIGITALE"
+    echo ""
+
+    pkcs11-tool --module "$MODULE" \
+        --login \
+        --sign \
+        --label "Firma Qualificata" \
+        -m SHA256-RSA-PKCS \
+        --input-file "$INPUT_FILE" \
+        --output-file "$OUTPUT_FILE"
+fi
+
+if [ -f "$OUTPUT_FILE" ] && [ -s "$OUTPUT_FILE" ]; then
+    echo ""
+    echo "✅ Firma digitale generata con successo in: $OUTPUT_FILE"
+    echo "📊 Dimensione firma: $(wc -c < "$OUTPUT_FILE") byte (RSA 2048-bit SHA-256)"
+else
+    echo "❌ Errore durante la generazione della firma."
+    exit 1
+fi

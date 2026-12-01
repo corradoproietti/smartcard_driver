@@ -1,6 +1,13 @@
 use smartcard_driver::apdu::{CommandApdu, StatusWord};
 use smartcard_driver::card::{detect_card_model, CardModel};
-use smartcard_driver::cns::{PersonalData, PersonalDataExtra};
+use smartcard_driver::cns::{PersonalData, PersonalDataExtra, PersonalDataVar};
+use smartcard_driver::crypto::asn1::ParsedCertificate;
+use smartcard_driver::pkcs11::objects::ObjectStore;
+use smartcard_driver::pkcs11::types::*;
+use smartcard_driver::pkcs11::{
+    C_Digest, C_DigestInit, C_Finalize, C_GenerateRandom, C_GetFunctionList, C_GetInfo,
+    C_GetMechanismList, C_Initialize,
+};
 
 #[test]
 fn test_apdu_serialization() {
@@ -103,6 +110,207 @@ fn test_sha256_implementation() {
 }
 
 #[test]
+fn test_sha1_sha384_sha512_and_pss() {
+    let sha1_abc = smartcard_driver::crypto::sha1(b"abc");
+    assert_eq!(
+        sha1_abc.iter().map(|b| format!("{:02x}", b)).collect::<String>(),
+        "a9993e364706816aba3e25717850c26c9cd0d89d"
+    );
+
+    let sha384_abc = smartcard_driver::crypto::sha384(b"abc");
+    assert_eq!(
+        sha384_abc.iter().map(|b| format!("{:02x}", b)).collect::<String>(),
+        "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+    );
+
+    let sha512_abc = smartcard_driver::crypto::sha512(b"abc");
+    assert_eq!(
+        sha512_abc.iter().map(|b| format!("{:02x}", b)).collect::<String>(),
+        "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f"
+    );
+
+    let pss = smartcard_driver::crypto::emsa_pss_encode(
+        &smartcard_driver::crypto::sha256(b"abc"),
+        smartcard_driver::crypto::PssHashAlg::Sha256,
+        32,
+        2047,
+    )
+    .expect("EMSA-PSS encoding failed");
+    assert_eq!(pss.len(), 256);
+    assert_eq!(pss[255], 0xBC);
+    assert_eq!(pss[0] & 0x80, 0x00);
+}
+
+#[test]
+fn test_cns_binary_roundtrip() {
+    let pd = PersonalData {
+        cognome: "ROSSI".into(),
+        nome: "MARIO".into(),
+        codice_fiscale: "RSSMRA80A01H501U".into(),
+        ..Default::default()
+    };
+    let decoded_pd = PersonalData::from_bytes(&pd.to_bytes()).expect("PersonalData roundtrip failed");
+    assert_eq!(decoded_pd, pd);
+
+    let pe = PersonalDataExtra {
+        ente_rilascio: "E00000".into(),
+        matricola: "12345678".into(),
+        ..Default::default()
+    };
+    let decoded_pe = PersonalDataExtra::from_bytes(&pe.to_bytes()).expect("PersonalDataExtra roundtrip failed");
+    assert_eq!(decoded_pe, pe);
+
+    let pv = PersonalDataVar {
+        grado: "CAP".into(),
+        ente: "Aeronautica Militare".into(),
+        ..Default::default()
+    };
+    let decoded_pv = PersonalDataVar::from_bytes(&pv.to_bytes()).expect("PersonalDataVar roundtrip failed");
+    assert_eq!(decoded_pv, pv);
+}
+
+fn der_tlv(tag: u8, value: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    let len = value.len();
+    if len < 0x80 {
+        out.push(len as u8);
+    } else if len <= 0xFF {
+        out.push(0x81);
+        out.push(len as u8);
+    } else {
+        out.push(0x82);
+        out.push((len >> 8) as u8);
+        out.push((len & 0xFF) as u8);
+    }
+    out.extend_from_slice(value);
+    out
+}
+
+fn build_synthetic_x509(serial: &[u8], modulus: &[u8; 256]) -> Vec<u8> {
+    let mut mod_int_val = vec![0x00];
+    mod_int_val.extend_from_slice(modulus);
+    let rsa_pub = der_tlv(
+        0x30,
+        &[der_tlv(0x02, &mod_int_val), der_tlv(0x02, &[0x01, 0x00, 0x01])].concat(),
+    );
+    let mut bit_string_val = vec![0x00];
+    bit_string_val.extend_from_slice(&rsa_pub);
+    let spki = der_tlv(
+        0x30,
+        &[der_tlv(0x30, &[0x06, 0x01, 0x00]), der_tlv(0x03, &bit_string_val)].concat(),
+    );
+    let tbs = der_tlv(
+        0x30,
+        &[
+            der_tlv(0xA0, &der_tlv(0x02, &[0x02])), // v3
+            der_tlv(0x02, serial),
+            der_tlv(0x30, &[0x06, 0x01, 0x00]), // sigAlg
+            der_tlv(0x30, &[0x31, 0x03, 0x02, 0x01, 0x01]), // issuer
+            der_tlv(0x30, &[0x05, 0x00]), // validity
+            der_tlv(0x30, &[0x31, 0x03, 0x02, 0x01, 0x02]), // subject
+            spki,
+        ]
+        .concat(),
+    );
+    der_tlv(0x30, &tbs)
+}
+
+#[test]
+fn test_asn1_and_pkcs11_object_store() {
+    let der_firma = build_synthetic_x509(&[0x11, 0x22, 0x33, 0x44], &[0xAB; 256]);
+    let der_cns = build_synthetic_x509(&[0x55, 0x66, 0x77, 0x88], &[0xCD; 256]);
+
+    let parsed_firma = ParsedCertificate::parse(&der_firma).expect("ASN.1 parse failed for Firma");
+    assert_eq!(parsed_firma.modulus, vec![0xAB; 256]);
+    assert_eq!(parsed_firma.exponent, vec![0x01, 0x00, 0x01]);
+    assert_eq!(parsed_firma.serial_number, vec![0x02, 0x04, 0x11, 0x22, 0x33, 0x44]);
+
+    let parsed_cns = ParsedCertificate::parse(&der_cns).expect("ASN.1 parse failed for CNS0");
+
+    let mut store = ObjectStore::new();
+    store.populate_from_certificates(Some(&parsed_firma), Some(&parsed_cns), Some("ROSSI MARIO".into()));
+    store.insert_data_object(9, "EF_DATI_PERSONALI", b"test".to_vec());
+
+    let public_objs = store.find_objects(&[], false);
+    assert_eq!(public_objs, vec![1, 2, 3, 4, 7, 9]);
+
+    let all_objs = store.find_objects(&[], true);
+    assert_eq!(all_objs, vec![1, 2, 3, 4, 5, 6, 7, 9]);
+
+    let mut cls = CKO_CERTIFICATE;
+    let tmpl = [CK_ATTRIBUTE {
+        type_: CKA_CLASS,
+        pValue: (&mut cls as *mut CK_OBJECT_CLASS) as *mut std::ffi::c_void,
+        ulValueLen: std::mem::size_of::<CK_OBJECT_CLASS>() as std::ffi::c_ulong,
+    }];
+    assert_eq!(store.find_objects(&tmpl, false), vec![1, 2]);
+
+    let mut label_buf = [0u8; 32];
+    let mut attr_q = [CK_ATTRIBUTE {
+        type_: CKA_LABEL,
+        pValue: label_buf.as_mut_ptr() as *mut std::ffi::c_void,
+        ulValueLen: label_buf.len() as std::ffi::c_ulong,
+    }];
+    assert_eq!(store.get_attribute_value(1, &mut attr_q), CKR_OK);
+    assert_eq!(&label_buf[..attr_q[0].ulValueLen as usize], b"Firma Qualificata");
+}
+
+#[test]
+fn test_pkcs11_cryptoki_function_list_and_lifecycle() {
+    unsafe {
+        let mut fn_list_ptr: *const CK_FUNCTION_LIST = std::ptr::null();
+        assert_eq!(C_GetFunctionList(&mut fn_list_ptr), CKR_OK);
+        assert!(!fn_list_ptr.is_null());
+
+        let fns = &*fn_list_ptr;
+        assert_eq!(fns.version.major, 2);
+        assert_eq!(fns.version.minor, 40);
+        assert_eq!(std::mem::size_of::<CK_FUNCTION_LIST>(), 69 * std::mem::size_of::<usize>());
+
+        assert_eq!(C_Initialize(std::ptr::null_mut()), CKR_OK);
+
+        let mut info: CK_INFO = std::mem::zeroed();
+        assert_eq!(C_GetInfo(&mut info), CKR_OK);
+        assert_eq!(info.cryptoki_version.major, 2);
+        assert_eq!(info.cryptoki_version.minor, 40);
+        assert!(std::str::from_utf8(&info.library_description).unwrap().starts_with("ATe PKCS#11 Module"));
+
+        let mut mech_count: std::ffi::c_ulong = 0;
+        assert_eq!(C_GetMechanismList(0, std::ptr::null_mut(), &mut mech_count), CKR_OK);
+        assert_eq!(mech_count, 15);
+
+        let mut mech = CK_MECHANISM {
+            mechanism: CKM_SHA256,
+            pParameter: std::ptr::null_mut(),
+            ulParameterLen: 0,
+        };
+        assert_eq!(C_DigestInit(0, &mut mech), CKR_OK);
+        let input = b"abc";
+        let mut digest = [0u8; 32];
+        let mut digest_len: std::ffi::c_ulong = 32;
+        assert_eq!(
+            C_Digest(
+                0,
+                input.as_ptr() as *mut u8,
+                input.len() as std::ffi::c_ulong,
+                digest.as_mut_ptr(),
+                &mut digest_len
+            ),
+            CKR_OK
+        );
+        assert_eq!(digest_len, 32);
+        assert_eq!(digest, smartcard_driver::crypto::sha256(b"abc"));
+
+        let mut rnd = [0u8; 16];
+        assert_eq!(C_GenerateRandom(0, rnd.as_mut_ptr(), 16), CKR_OK);
+        assert_eq!(C_GenerateRandom(0, std::ptr::null_mut(), 0), CKR_OK);
+        assert_eq!(C_GenerateRandom(0, std::ptr::null_mut(), 16), CKR_ARGUMENTS_BAD);
+
+        assert_eq!(C_Finalize(std::ptr::null_mut()), CKR_OK);
+    }
+}
+
+#[test]
 fn test_live_card_probe() {
     let pcsc = match smartcard_driver::pcsc::PcscContext::establish() {
         Ok(c) => c,
@@ -185,12 +393,6 @@ fn test_live_card_probe() {
 
     // 5. Test non-destructive PIN status queries (Lc=0, no attempts consumed)
     println!("--- Testing PIN Status (Lc=0) across environments ---");
-    let envs: Vec<(&str, Vec<u8>)> = vec![
-        ("MF 3F 00", vec![0x3F, 0x00]),
-        ("DF 11 00", vec![0x11, 0x00]),
-        ("DF 14 00 90 02", vec![0x14, 0x00, 0x90, 0x02]),
-    ];
-
     let envs: Vec<(&str, Vec<u8>)> = vec![
         ("MF 3F 00", vec![0x3F, 0x00]),
         ("DF 11 00", vec![0x11, 0x00]),

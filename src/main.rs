@@ -79,6 +79,11 @@ fn main() {
     }
     println!("============================================================\n");
 
+    if matches!(cmd, "help" | "--help" | "-h") {
+        print_usage(&program);
+        return;
+    }
+
     let manager = match SmartCardManager::new() {
         Ok(m) => m,
         Err(e) => {
@@ -444,8 +449,12 @@ fn main() {
                     println!("\n✅ Firma Autenticazione generata con successo!");
                     println!("📁 File firma salvato:   {}", sig_path);
                     println!("📏 Lunghezza firma RSA:  {} bit ({} byte)", signature.len() * 8, signature.len());
-                    println!("🔏 Impronta Firma (HEX): {}", &sig_hex[..64]);
-                    println!("                        ... [{}]", &sig_hex[sig_hex.len() - 32..]);
+                    if sig_hex.len() >= 64 {
+                        println!("🔏 Impronta Firma (HEX): {}", &sig_hex[..64]);
+                        println!("                        ... [{}]", &sig_hex[sig_hex.len() - 32..]);
+                    } else {
+                        println!("🔏 Impronta Firma (HEX): {}", sig_hex);
+                    }
                 }
                 Err(e) => {
                     eprintln!("❌ Errore durante la generazione della firma: {}", e);
@@ -508,16 +517,17 @@ fn main() {
                     println!("\n✅ Firma Digitale generata con successo!");
                     println!("📁 File firma salvato:   {}", sig_path);
                     println!("📏 Lunghezza firma RSA:  {} bit ({} byte)", signature.len() * 8, signature.len());
-                    println!("🔏 Impronta Firma (HEX): {}", &sig_hex[..64]);
-                    println!("                        ... [{}]", &sig_hex[sig_hex.len() - 32..]);
+                    if sig_hex.len() >= 64 {
+                        println!("🔏 Impronta Firma (HEX): {}", &sig_hex[..64]);
+                        println!("                        ... [{}]", &sig_hex[sig_hex.len() - 32..]);
+                    } else {
+                        println!("🔏 Impronta Firma (HEX): {}", sig_hex);
+                    }
                 }
                 Err(e) => {
                     eprintln!("❌ Errore durante la generazione della firma: {}", e);
                 }
             }
-        }
-        "help" | "--help" | "-h" => {
-            print_usage(&program);
         }
         other => {
             eprintln!("❌ Comando sconosciuto: '{}'", other);

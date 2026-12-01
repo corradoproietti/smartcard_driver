@@ -127,15 +127,53 @@ pub fn detect_card_model(atr: &[u8]) -> CardModel {
 pub trait CardDriver: Send + Sync {
     fn model(&self) -> CardModel;
     fn read_serial(&self, conn: &CardConnection) -> Result<String, PcscError>;
-    fn read_personal_data(&self, conn: &CardConnection) -> Result<PersonalData, PcscError>;
-    fn read_personal_data_extra(&self, conn: &CardConnection) -> Result<PersonalDataExtra, PcscError>;
-    fn read_personal_data_var(&self, conn: &CardConnection) -> Result<PersonalDataVar, PcscError>;
+    fn read_personal_data(&self, conn: &CardConnection) -> Result<PersonalData, PcscError> {
+        let resp = conn.select_path_from_mf(&[0x11, 0x00, 0x11, 0x02])?;
+        if !resp.is_success() {
+            return Err(PcscError::ApduError(format!(
+                "Selezione EF.DatiPersonali fallita: {}",
+                resp.status
+            )));
+        }
+        let raw = conn.read_full_ef()?;
+        PersonalData::parse(&raw).map_err(|e| PcscError::ApduError(e.to_string()))
+    }
+    fn read_personal_data_extra(&self, conn: &CardConnection) -> Result<PersonalDataExtra, PcscError> {
+        let resp = conn.select_path_from_mf(&[0x12, 0x00, 0x12, 0x01])?;
+        if !resp.is_success() {
+            return Err(PcscError::ApduError(format!(
+                "Selezione EF.DatiAggiuntivi fallita: {}",
+                resp.status
+            )));
+        }
+        let raw = conn.read_full_ef()?;
+        PersonalDataExtra::parse(&raw).map_err(|e| PcscError::ApduError(e.to_string()))
+    }
+    fn read_personal_data_var(&self, conn: &CardConnection) -> Result<PersonalDataVar, PcscError> {
+        let resp = conn.select_path_from_mf(&[0x12, 0x00, 0x12, 0x03])?;
+        if !resp.is_success() {
+            return Err(PcscError::ApduError(format!(
+                "Selezione EF.DatiVariabili fallita: {}",
+                resp.status
+            )));
+        }
+        let raw = conn.read_full_ef()?;
+        PersonalDataVar::parse(&raw).map_err(|e| PcscError::ApduError(e.to_string()))
+    }
     fn verify_pin(&self, conn: &CardConnection, pin_type: PinType, pin: &str) -> Result<StatusWord, PcscError>;
     fn verify_signature_pin_hierarchical(&self, conn: &CardConnection, pin_firma: &str, _pin_carta: Option<&str>) -> Result<StatusWord, PcscError> {
         self.verify_pin(conn, PinType::SignaturePin, pin_firma)
     }
     fn change_pin(&self, conn: &CardConnection, pin_type: PinType, old_pin: &str, new_pin: &str) -> Result<StatusWord, PcscError>;
     fn unblock_pin(&self, conn: &CardConnection, pin_type: PinType, puk: &str, new_pin: &str) -> Result<StatusWord, PcscError>;
+    fn read_certificate(&self, conn: &CardConnection, _pin_type: PinType) -> Result<Vec<u8>, PcscError> {
+        let path = [0x11, 0x00, 0x11, 0x03];
+        let resp = conn.select_path_from_mf(&path)?;
+        if !resp.is_success() {
+            return Err(PcscError::ApduError(format!("Selezione EF.Certificato CNS fallita: {}", resp.status)));
+        }
+        conn.read_full_ef()
+    }
     fn sign_hash(&self, conn: &CardConnection, key_ref: u8, hash: &[u8]) -> Result<Vec<u8>, PcscError>;
     fn sign_full(
         &self,

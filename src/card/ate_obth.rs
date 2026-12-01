@@ -1,6 +1,5 @@
 use crate::apdu::{CommandApdu, StatusWord};
 use crate::card::{CardDriver, CardModel, PinType};
-use crate::cns::{PersonalData, PersonalDataExtra, PersonalDataVar};
 use crate::pcsc::{CardConnection, PcscError};
 use log::{debug, info, warn};
 
@@ -179,8 +178,8 @@ impl AteOberthurDriver {
                 let _ = conn.select_path_from_mf(&[0x14, 0x00, 0x90, 0x02])?;
             }
             PinType::CardPin | PinType::CardPuk => {
-                debug!("Selezione ambiente PIN Carta: DF(11 00)...");
-                let _ = conn.select_path_from_mf(&[0x11, 0x00])?;
+                debug!("Selezione ambiente PIN Carta: MF(3F 00)...");
+                let _ = conn.select_path_from_mf(&[])?;
             }
         }
         Ok(())
@@ -299,51 +298,6 @@ impl CardDriver for AteOberthurDriver {
         Ok(clean_str)
     }
 
-    /// Legge i Dati Personali Pubblici (PDATA) dal path `11 00 11 02`
-    fn read_personal_data(&self, conn: &CardConnection) -> Result<PersonalData, PcscError> {
-        let path = [0x11, 0x00, 0x11, 0x02];
-        let resp = conn.select_path_from_mf(&path)?;
-        if !resp.is_success() {
-            return Err(PcscError::ApduError(format!(
-                "Selezione EF.DatiPersonali fallita: {}",
-                resp.status
-            )));
-        }
-
-        let raw = conn.read_full_ef()?;
-        PersonalData::parse(&raw).map_err(|e| PcscError::ApduError(e.to_string()))
-    }
-
-    /// Legge i Dati Aggiuntivi e Militari (PDATA_EXTRA) dal path `12 00 12 01`
-    fn read_personal_data_extra(&self, conn: &CardConnection) -> Result<PersonalDataExtra, PcscError> {
-        let path = [0x12, 0x00, 0x12, 0x01];
-        let resp = conn.select_path_from_mf(&path)?;
-        if !resp.is_success() {
-            return Err(PcscError::ApduError(format!(
-                "Selezione EF.DatiAggiuntivi fallita: {}",
-                resp.status
-            )));
-        }
-
-        let raw = conn.read_full_ef()?;
-        PersonalDataExtra::parse(&raw).map_err(|e| PcscError::ApduError(e.to_string()))
-    }
-
-    /// Legge i Dati di Servizio Variabili (PDATA_VAR) dal path `12 00 12 03`
-    fn read_personal_data_var(&self, conn: &CardConnection) -> Result<PersonalDataVar, PcscError> {
-        let path = [0x12, 0x00, 0x12, 0x03];
-        let resp = conn.select_path_from_mf(&path)?;
-        if !resp.is_success() {
-            return Err(PcscError::ApduError(format!(
-                "Selezione EF.DatiVariabili fallita: {}",
-                resp.status
-            )));
-        }
-
-        let raw = conn.read_full_ef()?;
-        PersonalDataVar::parse(&raw).map_err(|e| PcscError::ApduError(e.to_string()))
-    }
-
     /// Verifica il PIN della carta o di firma
     fn verify_pin(&self, conn: &CardConnection, pin_type: PinType, pin: &str) -> Result<StatusWord, PcscError> {
         self.select_pin_environment(conn, pin_type)?;
@@ -358,9 +312,7 @@ impl CardDriver for AteOberthurDriver {
     /// Verifica il PIN di firma eseguendo l'autenticazione gerarchica sotto Secure Messaging (SM)
     fn verify_signature_pin_hierarchical(&self, conn: &CardConnection, pin_firma: &str, pin_carta: Option<&str>) -> Result<StatusWord, PcscError> {
         // 1. Reset al Master File (MF)
-        let mf_apdu = CommandApdu::new(0x00, 0xA4, 0x00, 0x00);
-        let _ = conn.transmit(&mf_apdu)?;
-        let _ = conn.transmit(&mf_apdu)?;
+        let _ = conn.select_path_from_mf(&[])?;
 
         // 2. Se è fornito esplicitamente un PIN Carta, esegue l'autenticazione preventiva
         if let Some(c_pin) = pin_carta {
@@ -382,11 +334,7 @@ impl CardDriver for AteOberthurDriver {
         }
 
         // 3. Selezione DF Ambiente Chiavi Firma [14 00 90 02]
-        let _ = conn.transmit(&mf_apdu)?;
-        let sel_df = CommandApdu::new(0x00, 0xA4, 0x08, 0x00)
-            .with_data(&[0x14, 0x00, 0x90, 0x02])
-            .with_le(0xFF);
-        let resp_df = conn.transmit(&sel_df)?;
+        let resp_df = conn.select_path_from_mf(&[0x14, 0x00, 0x90, 0x02])?;
         if !resp_df.is_success() {
             return Ok(resp_df.status);
         }
@@ -440,6 +388,69 @@ impl CardDriver for AteOberthurDriver {
         Ok(resp.status)
     }
 
+    /// Legge il certificato X.509 DER dal DF 14 00 90 01
+    fn read_certificate(&self, conn: &CardConnection, pin_type: PinType) -> Result<Vec<u8>, PcscError> {
+        let ef_bytes: [u8; 2] = match pin_type {
+            PinType::SignaturePin => [0x20, 0x02],
+            _ => [0x20, 0x03],
+        };
+
+        let full_path = [0x14, 0x00, 0x90, 0x01, ef_bytes[0], ef_bytes[1]];
+        let mut resp_ef = conn.select_path_from_mf(&full_path)?;
+        if !resp_ef.is_success() {
+            // Fallback a selezione a due passi: DF 14 00 90 01 -> EF 20 02 / 20 03
+            let resp_df = conn.select_path_from_mf(&[0x14, 0x00, 0x90, 0x01])?;
+            if !resp_df.is_success() {
+                return Err(PcscError::ApduError(format!("Selezione DF certificati fallita: {}", resp_df.status)));
+            }
+            let sel_ef = CommandApdu::new(0x00, 0xA4, 0x00, 0x00)
+                .with_data(&ef_bytes)
+                .with_le(256);
+            resp_ef = conn.transmit(&sel_ef)?;
+            if !resp_ef.is_success() {
+                return Err(PcscError::ApduError(format!("Selezione EF certificato {:02X?} fallita: {}", ef_bytes, resp_ef.status)));
+            }
+        }
+
+        // Determina la dimensione del file dai dati FCP (Tag 80)
+        let mut expected_len = 2048;
+        if let Some(pos) = resp_ef.data.windows(2).position(|w| w[0] == 0x80 && w[1] == 0x02) {
+            if pos + 3 < resp_ef.data.len() {
+                expected_len = ((resp_ef.data[pos + 2] as usize) << 8) | (resp_ef.data[pos + 3] as usize);
+            }
+        }
+
+        let mut offset: u16 = 0;
+        let mut cert_data = Vec::with_capacity(expected_len);
+        while (offset as usize) < expected_len {
+            let rem = expected_len - (offset as usize);
+            let chunk = if rem > 0xFF { 0xFF } else { rem as u8 };
+            let apdu = CommandApdu::read_binary(offset, chunk);
+            let resp = conn.transmit(&apdu)?;
+            if !resp.is_success() && !resp.status.has_more_bytes() {
+                if resp.status.is_wrong_length() {
+                    let exact_le = resp.status.sw2();
+                    let retry_apdu = CommandApdu::read_binary(offset, exact_le);
+                    let retry_resp = conn.transmit(&retry_apdu)?;
+                    if retry_resp.is_success() && !retry_resp.data.is_empty() {
+                        cert_data.extend_from_slice(&retry_resp.data);
+                    }
+                }
+                break;
+            }
+            if resp.data.is_empty() {
+                break;
+            }
+            cert_data.extend_from_slice(&resp.data);
+            offset += resp.data.len() as u16;
+            if resp.data.len() < chunk as usize {
+                break;
+            }
+        }
+
+        Ok(cert_data)
+    }
+
     /// Esegue la firma crittografica RSA completa
     fn sign_full(
         &self,
@@ -450,11 +461,10 @@ impl CardDriver for AteOberthurDriver {
         digest_info: &[u8],
     ) -> Result<Vec<u8>, PcscError> {
         if pin_type == PinType::SignaturePin {
-            // === FLUSSO FIRMA QUALIFICATA (ATe-OBTH / CNS) SOTTO SECURE MESSAGING ===
-            let mf_apdu = CommandApdu::new(0x00, 0xA4, 0x00, 0x00);
+            // === FLUSSO FIRMA QUALIFICATA (ATe / CNS ATe-OBTH) SOTTO SECURE MESSAGING ===
+            let mf_apdu = CommandApdu::new(0x00, 0xA4, 0x00, 0x00).with_data(&[0x3F, 0x00]);
 
             // 1. Reset MF
-            let _ = conn.transmit(&mf_apdu)?;
             let _ = conn.transmit(&mf_apdu)?;
 
             // 2. Passo 1/2: Verifica PIN Carta (CNS) se fornito
@@ -538,39 +548,100 @@ impl CardDriver for AteOberthurDriver {
                 }
             }
         } else {
-            // === FLUSSO FIRMA AUTENTICAZIONE (CNS) ===
+            // === FLUSSO FIRMA AUTENTICAZIONE (CNS0 - Key 0x0C) ===
+            // La chiave CNS0 (0x0C) utilizza il template CT (MSE SET P2=0xB8) e PSO: DEC Chained (10/00 2A 80 86)
+            // su blocco PKCS#1 v1.5 Block Type 1 (00 01 FF...FF 00 || DigestInfo) preceduto da indicatore 0x00 (257 byte).
             let (_sign_key_detected, auth_key_detected) = self.detect_key_ids(conn);
             let key_ref = auth_key_detected;
 
+            // 1. Selezione DF Ambiente Chiavi [14 00 90 02]
             debug!("AteOberthurDriver: Selezione DF Ambiente Chiavi [14 00 90 02] (Key 0x{:02X})...", key_ref);
-            let _ = conn.select_path_from_mf(&[0x14, 0x00, 0x90, 0x02])?;
+            let resp_df = conn.select_path_from_mf(&[0x14, 0x00, 0x90, 0x02])?;
+            if !resp_df.is_success() {
+                return Err(PcscError::ApduError(format!("Selezione DF 14 00 90 02 fallita: {}", resp_df.status)));
+            }
 
+            // 2. MSE RESTORE 03 (00 22 F3 03)
             let restore_apdu = CommandApdu::new(0x00, 0x22, 0xF3, 0x03);
             let _ = conn.transmit(&restore_apdu)?;
 
-            let mse_apdu = CommandApdu::new(0x00, 0x22, 0xF1, 0xB6).with_data(&[0x83, 0x01, key_ref]);
-            let _ = conn.transmit(&mse_apdu)?;
+            // 3. MSE SET per chiave CNS0 (00 22 F1 B8 03 83 01 <key_ref>)
+            let mse_apdu = CommandApdu::new(0x00, 0x22, 0xF1, 0xB8).with_data(&[0x83, 0x01, key_ref]);
+            let resp_mse = conn.transmit(&mse_apdu)?;
+            if !resp_mse.is_success() {
+                return Err(PcscError::ApduError(format!("MSE SET (B8) per CNS0 fallito: {}", resp_mse.status)));
+            }
 
-            debug!("AteOberthurDriver: Verifica PIN Carta (P2=0x90)...");
+            // 4. Verifica PIN Carta (P2=0x10, fallback P2=0x90 solo se 0x6A88/0x6D00)
+            debug!("AteOberthurDriver: Verifica PIN Carta (P2=0x10)...");
             let pin_bytes = Self::format_pin(pin_firma.trim());
-            let apdu_auth = CommandApdu::verify_pin(0x90, &pin_bytes);
-            let resp_auth = conn.transmit(&apdu_auth)?;
+            let apdu_pin10 = CommandApdu::verify_pin(0x10, &pin_bytes);
+            let mut resp_auth = conn.transmit(&apdu_pin10)?;
+            if resp_auth.status.0 == 0x6A88 || resp_auth.status.0 == 0x6D00 {
+                let apdu_pin90 = CommandApdu::verify_pin(0x90, &pin_bytes);
+                resp_auth = conn.transmit(&apdu_pin90)?;
+            }
             if !resp_auth.is_success() {
                 return Err(PcscError::ApduError(format!("Verifica PIN Carta fallita: {}", resp_auth.status)));
             }
 
-            debug!("AteOberthurDriver: Esecuzione PSO CDS standard...");
-            let pso_apdu = CommandApdu::new(0x00, 0x2A, 0x9E, 0x9A)
-                .with_data(digest_info)
-                .with_le(256);
-            let pso_resp = conn.transmit(&pso_apdu)?;
-            if !pso_resp.is_success() {
-                return Err(PcscError::ApduError(format!("Comando PSO CDS fallito: {}", pso_resp.status)));
+            // 5. Costruzione blocco PKCS#1 v1.5 BT1 a 256 byte + byte indicatore 0x00 iniziale (257 byte totali)
+            let bt1_block = if digest_info.len() == 256 {
+                digest_info.to_vec()
+            } else if digest_info.len() + 11 <= 256 {
+                crate::crypto::pkcs1_pad_digest_info(digest_info, 256)
+            } else {
+                return Err(PcscError::ApduError(format!(
+                    "Dati da firmare troppo lunghi per RSA-2048 BT1: {} byte",
+                    digest_info.len()
+                )));
+            };
+
+            let mut dec_buf = Vec::with_capacity(257);
+            dec_buf.push(0x00);
+            dec_buf.extend_from_slice(&bt1_block);
+
+            // 6. Esecuzione PSO: DEC Chained (10 2A 80 86 81 <129 byte> + 00 2A 80 86 80 <128 byte> 00)
+            debug!("AteOberthurDriver: Esecuzione PSO DEC Chained [1/2] (10 2A 80 86, 129 byte)...");
+            let pso_chunk1 = CommandApdu::new(0x10, 0x2A, 0x80, 0x86).with_data(&dec_buf[0..129]);
+            let resp1 = conn.transmit(&pso_chunk1)?;
+            if !resp1.is_success() {
+                return Err(PcscError::ApduError(format!("PSO DEC Chained [1/2] fallito: {}", resp1.status)));
             }
-            Ok(pso_resp.data)
+
+            debug!("AteOberthurDriver: Esecuzione PSO DEC Chained [2/2] (00 2A 80 86, 128 byte)...");
+            let pso_chunk2 = CommandApdu::new(0x00, 0x2A, 0x80, 0x86)
+                .with_data(&dec_buf[129..257])
+                .with_le(256);
+            let resp2 = conn.transmit(&pso_chunk2)?;
+            if !resp2.is_success() && resp2.status.0 != 0x6310 && !resp2.status.has_more_bytes() {
+                return Err(PcscError::ApduError(format!("PSO DEC Chained [2/2] fallito: {}", resp2.status)));
+            }
+
+            let mut sig = resp2.data;
+            if resp2.status.has_more_bytes() {
+                let get_resp = CommandApdu::new(0x00, 0xC0, 0x00, 0x00).with_le(resp2.status.sw2() as u16);
+                let more = conn.transmit(&get_resp)?;
+                if !more.data.is_empty() {
+                    sig.extend_from_slice(&more.data);
+                }
+            } else if resp2.status.0 == 0x6310 || sig.len() < 256 {
+                let check_apdu = CommandApdu::new(0x00, 0x2A, 0x80, 0x86).with_le(256);
+                let resp_check = conn.transmit(&check_apdu)?;
+                if !resp_check.data.is_empty() {
+                    sig.extend_from_slice(&resp_check.data);
+                } else if resp_check.status.is_wrong_length() {
+                    let read_apdu = CommandApdu::new(0x00, 0x2A, 0x80, 0x86).with_le(resp_check.status.sw2() as u16);
+                    let resp_next = conn.transmit(&read_apdu)?;
+                    if !resp_next.data.is_empty() {
+                        sig.extend_from_slice(&resp_next.data);
+                    }
+                }
+            }
+
+            Ok(sig)
         }
     }
-
 
     /// Esegue la firma crittografica RSA su un digest tramite comandi MSE + PSO: CDS
     fn sign_hash(&self, conn: &CardConnection, key_ref: u8, hash: &[u8]) -> Result<Vec<u8>, PcscError> {
@@ -618,4 +689,3 @@ impl CardDriver for AteOberthurDriver {
         Ok(pso_resp.data)
     }
 }
-

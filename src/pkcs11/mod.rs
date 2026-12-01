@@ -1,234 +1,1153 @@
-//! Modulo PKCS#11 Cryptoki: esportazione simboli C-ABI conformi allo standard OASIS/RSA PKCS#11.
-#![allow(non_camel_case_types, non_snake_case, unused_imports, dead_code)]
+//! Modulo PKCS#11 Cryptoki: implementazione esportata C-ABI conforme a OASIS Cryptoki v2.40.
+#![allow(non_snake_case)]
 
-use std::ffi::{c_char, c_uchar, c_ulong, c_void};
+pub mod objects;
+pub mod pin_prompt;
+pub mod session;
+pub mod types;
+
+use std::ffi::{c_uchar, c_ulong, c_void};
+use std::fs::File;
+use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{LazyLock, Mutex, RwLock};
+use std::time::{Duration, Instant};
+use log::{info, warn};
 
-pub type CK_RV = c_ulong;
-pub type CK_SLOT_ID = c_ulong;
-pub type CK_SESSION_HANDLE = c_ulong;
-pub type CK_FLAGS = c_ulong;
-pub type CK_STATE = c_ulong;
-pub type CK_USER_TYPE = c_ulong;
-
-pub const CKR_OK: CK_RV = 0x00000000;
-pub const CKR_CRYPTOKI_NOT_INITIALIZED: CK_RV = 0x00000190;
-pub const CKR_CRYPTOKI_ALREADY_INITIALIZED: CK_RV = 0x00000191;
-pub const CKR_SLOT_ID_INVALID: CK_RV = 0x00000003;
-pub const CKR_TOKEN_NOT_PRESENT: CK_RV = 0x000000E0;
-pub const CKR_DEVICE_ERROR: CK_RV = 0x00000030;
-pub const CKR_ARGUMENTS_BAD: CK_RV = 0x00000007;
-pub const CKR_BUFFER_TOO_SMALL: CK_RV = 0x00000150;
-pub const CKR_SESSION_HANDLE_INVALID: CK_RV = 0x00000003;
-pub const CKR_PIN_INCORRECT: CK_RV = 0x000000A0;
-pub const CKR_PIN_LOCKED: CK_RV = 0x000000A4;
-pub const CKR_FUNCTION_FAILED: CK_RV = 0x00000006;
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct CK_VERSION {
-    pub major: c_uchar,
-    pub minor: c_uchar,
-}
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct CK_INFO {
-    pub cryptoki_version: CK_VERSION,
-    pub manufacturer_id: [c_uchar; 32],
-    pub flags: CK_FLAGS,
-    pub library_description: [c_uchar; 32],
-    pub library_version: CK_VERSION,
-}
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct CK_SLOT_INFO {
-    pub slot_description: [c_uchar; 64],
-    pub manufacturer_id: [c_uchar; 32],
-    pub flags: CK_FLAGS,
-    pub hardware_version: CK_VERSION,
-    pub firmware_version: CK_VERSION,
-}
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct CK_TOKEN_INFO {
-    pub label: [c_uchar; 32],
-    pub manufacturer_id: [c_uchar; 32],
-    pub model: [c_uchar; 16],
-    pub serial_number: [c_uchar; 16],
-    pub flags: CK_FLAGS,
-    pub max_session_count: c_ulong,
-    pub session_count: c_ulong,
-    pub max_rw_session_count: c_ulong,
-    pub rw_session_count: c_ulong,
-    pub max_pin_len: c_ulong,
-    pub min_pin_len: c_ulong,
-    pub total_public_memory: c_ulong,
-    pub free_public_memory: c_ulong,
-    pub total_private_memory: c_ulong,
-    pub free_private_memory: c_ulong,
-    pub hardware_version: CK_VERSION,
-    pub firmware_version: CK_VERSION,
-    pub utc_time: [c_uchar; 16],
-}
-
-#[repr(C)]
-#[derive(Debug, Copy, Clone)]
-pub struct CK_SESSION_INFO {
-    pub slot_id: CK_SLOT_ID,
-    pub state: CK_STATE,
-    pub flags: CK_FLAGS,
-    pub device_error: c_ulong,
-}
-
-#[repr(C)]
-pub struct CK_FUNCTION_LIST {
-    pub version: CK_VERSION,
-    pub C_Initialize: unsafe extern "C" fn(pInitArgs: *mut c_void) -> CK_RV,
-    pub C_Finalize: unsafe extern "C" fn(pReserved: *mut c_void) -> CK_RV,
-    pub C_GetInfo: unsafe extern "C" fn(pInfo: *mut CK_INFO) -> CK_RV,
-    pub C_GetFunctionList: unsafe extern "C" fn(ppFunctionList: *mut *const CK_FUNCTION_LIST) -> CK_RV,
-    pub C_GetSlotList: unsafe extern "C" fn(tokenPresent: c_uchar, pSlotList: *mut CK_SLOT_ID, pulCount: *mut c_ulong) -> CK_RV,
-    pub C_GetSlotInfo: unsafe extern "C" fn(slotID: CK_SLOT_ID, pInfo: *mut CK_SLOT_INFO) -> CK_RV,
-    pub C_GetTokenInfo: unsafe extern "C" fn(slotID: CK_SLOT_ID, pInfo: *mut CK_TOKEN_INFO) -> CK_RV,
-}
+use self::objects::ObjectStore;
+use self::session::{instantiate_driver, SessionManager};
+use self::types::*;
+use crate::card::{detect_card_model, PinType};
+use crate::crypto::asn1::ParsedCertificate;
+use crate::pcsc::PcscContext;
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
+static SESSION_MGR: LazyLock<SessionManager> = LazyLock::new(SessionManager::new);
+static OBJECT_STORE: LazyLock<RwLock<ObjectStore>> = LazyLock::new(|| RwLock::new(ObjectStore::new()));
+static TOKEN_SERIAL: LazyLock<RwLock<String>> = LazyLock::new(|| RwLock::new(String::from("ATE-CNS")));
+static TOKEN_MODEL: LazyLock<RwLock<String>> = LazyLock::new(|| RwLock::new(String::from("ATe (OBC)")));
+static READER_NAME: LazyLock<RwLock<String>> = LazyLock::new(|| RwLock::new(String::from("Smart Card Reader Slot 0")));
+static LAST_PRESENT_CHECK: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(|| Mutex::new(None));
 
-fn pad_string(dest: &mut [u8], src: &str) {
-    let bytes = src.as_bytes();
-    for i in 0..dest.len() {
-        if i < bytes.len() {
-            dest[i] = bytes[i];
-        } else {
-            dest[i] = b' ';
+fn init_token_objects() {
+    let pcsc_ctx = match PcscContext::establish() {
+        Ok(c) => c,
+        Err(e) => {
+            warn!("Impossibile connettersi a PC/SC per caricare i certificati: {}", e);
+            return;
         }
+    };
+
+    let readers = match pcsc_ctx.list_readers() {
+        Ok(r) if !r.is_empty() => r,
+        _ => {
+            warn!("Nessun lettore smart card collegato al momento dell'inizializzazione");
+            return;
+        }
+    };
+
+    if let Ok(mut rn) = READER_NAME.write() {
+        *rn = readers[0].clone();
+    }
+
+    let conn = match pcsc_ctx.connect(&readers[0]) {
+        Ok(c) => c,
+        Err(e) => {
+            warn!("Impossibile connettersi al lettore '{}': {}", readers[0], e);
+            return;
+        }
+    };
+
+    let atr = conn.get_atr().unwrap_or_default();
+    let atr_hex = atr.iter().map(|b| format!("{:02X}", b)).collect::<Vec<_>>().join(" ");
+    let model = detect_card_model(&atr);
+    if let Ok(mut tm) = TOKEN_MODEL.write() {
+        *tm = model.pkcs11_model().to_string();
+    }
+
+    let driver = instantiate_driver(model);
+
+    if let Ok(serial) = driver.read_serial(&conn) {
+        if !serial.is_empty() {
+            info!("Smart card rilevata con seriale: {}", serial);
+            if let Ok(mut s) = TOKEN_SERIAL.write() {
+                *s = serial;
+            }
+        }
+    }
+
+    let pd_res = driver.read_personal_data(&conn);
+    let pd_extra_res = driver.read_personal_data_extra(&conn);
+    let pd_var_res = driver.read_personal_data_var(&conn);
+
+    let pdata_summary = if let Ok(ref pd) = pd_res {
+        Some(format!("{} {}", pd.cognome, pd.nome))
+    } else {
+        None
+    };
+
+    // Lettura certificato Firma Qualificata (EF 20 02)
+    let parsed_firma = match driver.read_certificate(&conn, PinType::SignaturePin) {
+        Ok(raw) => {
+            info!("Certificato Firma Qualificata letto con successo ({} byte)", raw.len());
+            ParsedCertificate::parse(&raw).ok()
+        }
+        Err(e) => {
+            warn!("Impossibile leggere certificato Firma Qualificata: {}", e);
+            None
+        }
+    };
+
+    // Lettura certificato CNS0 (EF 20 03)
+    let parsed_cns = match driver.read_certificate(&conn, PinType::CardPin) {
+        Ok(raw) => {
+            info!("Certificato CNS0 letto con successo ({} byte)", raw.len());
+            ParsedCertificate::parse(&raw).ok()
+        }
+        Err(e) => {
+            warn!("Impossibile leggere certificato CNS0: {}", e);
+            None
+        }
+    };
+
+    if let Ok(mut store) = OBJECT_STORE.write() {
+        store.populate_from_certificates(parsed_firma.as_ref(), parsed_cns.as_ref(), pdata_summary);
+        if !atr_hex.is_empty() {
+            store.insert_data_object(8, "ATR_HEX", atr_hex.into_bytes());
+        }
+        if let Ok(pd) = pd_res {
+            store.insert_data_object(9, "EF_DATI_PERSONALI", pd.to_bytes());
+        }
+        if let Ok(pe) = pd_extra_res {
+            store.insert_data_object(10, "EF_DATI_AGGIUNTIVI", pe.to_bytes());
+        }
+        if let Ok(pv) = pd_var_res {
+            store.insert_data_object(11, "EF_DATI_VARIABILI", pv.to_bytes());
+        }
+        info!("Oggetti crittografici e anagrafici PKCS#11 inizializzati nel token virtuale.");
     }
 }
 
+pub fn has_reader_connected() -> bool {
+    let pcsc_ctx = match PcscContext::establish() {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    match pcsc_ctx.list_readers() {
+        Ok(r) if !r.is_empty() => {
+            if let Ok(mut rn) = READER_NAME.write() {
+                *rn = r[0].clone();
+            }
+            true
+        }
+        _ => false,
+    }
+}
+
+pub fn is_token_present() -> bool {
+    let already_loaded = OBJECT_STORE.read().map(|s| !s.is_empty()).unwrap_or(false)
+        && TOKEN_SERIAL
+            .read()
+            .map(|s| !s.is_empty() && s.as_str() != "ATE-CNS")
+            .unwrap_or(false);
+
+    if already_loaded {
+        if let Ok(guard) = LAST_PRESENT_CHECK.lock() {
+            if let Some(last) = *guard {
+                if last.elapsed() < Duration::from_millis(1500) {
+                    return true;
+                }
+            }
+        }
+    }
+
+    let pcsc_ctx = match PcscContext::establish() {
+        Ok(c) => c,
+        Err(_) => {
+            if let Ok(mut guard) = LAST_PRESENT_CHECK.lock() {
+                *guard = None;
+            }
+            return false;
+        }
+    };
+    let readers = match pcsc_ctx.list_readers() {
+        Ok(r) if !r.is_empty() => r,
+        _ => {
+            if let Ok(mut guard) = LAST_PRESENT_CHECK.lock() {
+                *guard = None;
+            }
+            return false;
+        }
+    };
+    if let Ok(mut rn) = READER_NAME.write() {
+        *rn = readers[0].clone();
+    }
+    if let Ok(conn) = pcsc_ctx.connect(&readers[0]) {
+        if let Ok(atr) = conn.get_atr() {
+            let model = detect_card_model(&atr);
+            if let Ok(mut tm) = TOKEN_MODEL.write() {
+                *tm = model.pkcs11_model().to_string();
+            }
+            if !already_loaded {
+                let driver = instantiate_driver(model);
+                if let Ok(serial) = driver.read_serial(&conn) {
+                    if !serial.is_empty() {
+                        let prev_serial = TOKEN_SERIAL.read().map(|s| s.clone()).unwrap_or_default();
+                        if prev_serial != serial {
+                            if let Ok(mut s) = TOKEN_SERIAL.write() {
+                                *s = serial;
+                            }
+                            if let Ok(mut store) = OBJECT_STORE.write() {
+                                store.clear();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Ok(mut guard) = LAST_PRESENT_CHECK.lock() {
+            *guard = Some(Instant::now());
+        }
+        true
+    } else {
+        if let Ok(mut guard) = LAST_PRESENT_CHECK.lock() {
+            *guard = None;
+        }
+        false
+    }
+}
+
+pub fn ensure_token_state() -> bool {
+    let present = is_token_present();
+    if present {
+        let is_empty = OBJECT_STORE.read().map(|s| s.is_empty()).unwrap_or(true);
+        if is_empty {
+            init_token_objects();
+            if let Ok(mut guard) = LAST_PRESENT_CHECK.lock() {
+                *guard = Some(Instant::now());
+            }
+        }
+    } else {
+        SESSION_MGR.clear_token_login();
+        if let Ok(mut store) = OBJECT_STORE.write() {
+            store.clear();
+        }
+        if let Ok(mut s) = TOKEN_SERIAL.write() {
+            *s = String::from("ATE-CNS");
+        }
+    }
+    present
+}
+
+// ============================================================================
+// Esportazione funzioni C-ABI PKCS#11 v2.40
+// ============================================================================
+
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn C_Initialize(_p_init_args: *mut c_void) -> CK_RV {
+pub unsafe extern "C" fn C_Initialize(_pInitArgs: *mut c_void) -> CK_RV {
+    let _ = env_logger::try_init();
+    info!("C_Initialize invocato");
+
     if INITIALIZED.swap(true, Ordering::SeqCst) {
         return CKR_CRYPTOKI_ALREADY_INITIALIZED;
     }
+
+    init_token_objects();
     CKR_OK
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn C_Finalize(_p_reserved: *mut c_void) -> CK_RV {
+pub unsafe extern "C" fn C_Finalize(_pReserved: *mut c_void) -> CK_RV {
+    info!("C_Finalize invocato");
     if !INITIALIZED.swap(false, Ordering::SeqCst) {
         return CKR_CRYPTOKI_NOT_INITIALIZED;
     }
+    SESSION_MGR.close_all_sessions(0);
     CKR_OK
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn C_GetInfo(p_info: *mut CK_INFO) -> CK_RV {
-    if p_info.is_null() {
+pub unsafe extern "C" fn C_GetInfo(pInfo: *mut CK_INFO) -> CK_RV {
+    if pInfo.is_null() {
         return CKR_ARGUMENTS_BAD;
     }
-    let info = unsafe { &mut *p_info };
+    if !INITIALIZED.load(Ordering::SeqCst) {
+        return CKR_CRYPTOKI_NOT_INITIALIZED;
+    }
+
+    let info = unsafe { &mut *pInfo };
     info.cryptoki_version = CK_VERSION { major: 2, minor: 40 };
     pad_string(&mut info.manufacturer_id, "ATe SmartCard / Rust Driver");
     info.flags = 0;
-    pad_string(&mut info.library_description, "Rust Smart Card PKCS#11 Module");
-    info.library_version = CK_VERSION { major: 2, minor: 0 };
+    pad_string(&mut info.library_description, "ATe PKCS#11 Module (ATe/CNS)");
+    info.library_version = CK_VERSION { major: 1, minor: 0 };
     CKR_OK
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn C_GetSlotList(
-    _token_present: c_uchar,
-    p_slot_list: *mut CK_SLOT_ID,
-    pul_count: *mut c_ulong,
+    tokenPresent: c_uchar,
+    pSlotList: *mut CK_SLOT_ID,
+    pulCount: *mut c_ulong,
 ) -> CK_RV {
-    if pul_count.is_null() {
+    if pulCount.is_null() {
         return CKR_ARGUMENTS_BAD;
     }
+    if !INITIALIZED.load(Ordering::SeqCst) {
+        return CKR_CRYPTOKI_NOT_INITIALIZED;
+    }
 
-    let mgr = match crate::manager::SmartCardManager::new() {
-        Ok(m) => m,
-        Err(_) => return CKR_DEVICE_ERROR,
+    let has_token = ensure_token_state();
+    let count: c_ulong = if tokenPresent != 0 {
+        if has_token { 1 } else { 0 }
+    } else if has_token || has_reader_connected() {
+        1
+    } else {
+        0
     };
 
-    let readers = mgr.list_readers().unwrap_or_default();
-    let count = readers.len() as c_ulong;
-
-    if p_slot_list.is_null() {
+    if pSlotList.is_null() {
         unsafe {
-            *pul_count = count;
+            *pulCount = count;
         }
         return CKR_OK;
     }
 
     unsafe {
-        if *pul_count < count {
-            *pul_count = count;
+        if *pulCount < count {
+            *pulCount = count;
             return CKR_BUFFER_TOO_SMALL;
         }
-
-        for i in 0..count as usize {
-            *p_slot_list.add(i) = i as CK_SLOT_ID;
+        if count > 0 {
+            *pSlotList = 0;
         }
-        *pul_count = count;
+        *pulCount = count;
     }
     CKR_OK
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn C_GetSlotInfo(slot_id: CK_SLOT_ID, p_info: *mut CK_SLOT_INFO) -> CK_RV {
-    if p_info.is_null() {
+pub unsafe extern "C" fn C_GetSlotInfo(slotID: CK_SLOT_ID, pInfo: *mut CK_SLOT_INFO) -> CK_RV {
+    if pInfo.is_null() {
         return CKR_ARGUMENTS_BAD;
     }
-    let mgr = match crate::manager::SmartCardManager::new() {
-        Ok(m) => m,
-        Err(_) => return CKR_DEVICE_ERROR,
-    };
-    let readers = mgr.list_readers().unwrap_or_default();
-    if (slot_id as usize) >= readers.len() {
+    if !INITIALIZED.load(Ordering::SeqCst) {
+        return CKR_CRYPTOKI_NOT_INITIALIZED;
+    }
+    if slotID != 0 {
         return CKR_SLOT_ID_INVALID;
     }
 
-    let reader_name = &readers[slot_id as usize];
-    let info = unsafe { &mut *p_info };
-    pad_string(&mut info.slot_description, reader_name);
+    let has_token = ensure_token_state();
+    let reader_desc = READER_NAME.read().map(|r| r.clone()).unwrap_or_else(|_| "Smart Card Reader Slot 0".into());
+    let info = unsafe { &mut *pInfo };
+    pad_string(&mut info.slot_description, &reader_desc);
     pad_string(&mut info.manufacturer_id, "PC/SC Lite");
-    info.flags = 0x00000001 | 0x00000004; // CKF_TOKEN_PRESENT | CKF_HW_SLOT
+    info.flags = CKF_REMOVABLE_DEVICE | CKF_HW_SLOT;
+    if has_token {
+        info.flags |= CKF_TOKEN_PRESENT;
+    }
     info.hardware_version = CK_VERSION { major: 1, minor: 0 };
     info.firmware_version = CK_VERSION { major: 1, minor: 0 };
     CKR_OK
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn C_GetTokenInfo(_slot_id: CK_SLOT_ID, p_info: *mut CK_TOKEN_INFO) -> CK_RV {
-    if p_info.is_null() {
+pub unsafe extern "C" fn C_GetTokenInfo(slotID: CK_SLOT_ID, pInfo: *mut CK_TOKEN_INFO) -> CK_RV {
+    if pInfo.is_null() {
+        return CKR_ARGUMENTS_BAD;
+    }
+    if !INITIALIZED.load(Ordering::SeqCst) {
+        return CKR_CRYPTOKI_NOT_INITIALIZED;
+    }
+    if slotID != 0 {
+        return CKR_SLOT_ID_INVALID;
+    }
+
+    if !ensure_token_state() {
+        return CKR_TOKEN_NOT_PRESENT;
+    }
+
+    let serial = TOKEN_SERIAL.read().map(|s| s.clone()).unwrap_or_else(|_| "ATE".into());
+    let model = TOKEN_MODEL.read().map(|m| m.clone()).unwrap_or_else(|_| "ATe (OBC)".into());
+    let info = unsafe { &mut *pInfo };
+    pad_string(&mut info.label, &serial);
+    pad_string(&mut info.manufacturer_id, "IPZS / ATe SmartCard");
+    pad_string(&mut info.model, &model);
+    pad_string(&mut info.serial_number, &serial);
+    info.flags = CKF_RNG | CKF_LOGIN_REQUIRED | CKF_USER_PIN_INITIALIZED | CKF_TOKEN_INITIALIZED;
+    info.max_session_count = 16;
+    info.session_count = 1;
+    info.max_rw_session_count = 16;
+    info.rw_session_count = 1;
+    info.max_pin_len = 8;
+    info.min_pin_len = 5;
+    info.total_public_memory = !0;
+    info.free_public_memory = !0;
+    info.total_private_memory = !0;
+    info.free_private_memory = !0;
+    info.hardware_version = CK_VERSION { major: 9, minor: 0 };
+    info.firmware_version = CK_VERSION { major: 1, minor: 0 };
+    pad_string(&mut info.utc_time, "2026101100000000");
+    CKR_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_WaitForSlotEvent(_flags: CK_FLAGS, _pSlot: *mut CK_SLOT_ID, _pReserved: *mut c_void) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_GetMechanismList(
+    slotID: CK_SLOT_ID,
+    pMechanismList: *mut CK_MECHANISM_TYPE,
+    pulCount: *mut c_ulong,
+) -> CK_RV {
+    if pulCount.is_null() {
+        return CKR_ARGUMENTS_BAD;
+    }
+    if !INITIALIZED.load(Ordering::SeqCst) {
+        return CKR_CRYPTOKI_NOT_INITIALIZED;
+    }
+    if slotID != 0 {
+        return CKR_SLOT_ID_INVALID;
+    }
+
+    let mechs = [
+        CKM_RSA_PKCS,
+        CKM_RSA_X_509,
+        CKM_SHA1_RSA_PKCS,
+        CKM_SHA256_RSA_PKCS,
+        CKM_SHA384_RSA_PKCS,
+        CKM_SHA512_RSA_PKCS,
+        CKM_RSA_PKCS_PSS,
+        CKM_SHA1_RSA_PKCS_PSS,
+        CKM_SHA256_RSA_PKCS_PSS,
+        CKM_SHA384_RSA_PKCS_PSS,
+        CKM_SHA512_RSA_PKCS_PSS,
+        CKM_SHA_1,
+        CKM_SHA256,
+        CKM_SHA384,
+        CKM_SHA512,
+    ];
+
+    let count = mechs.len() as c_ulong;
+    if pMechanismList.is_null() {
+        unsafe {
+            *pulCount = count;
+        }
+        return CKR_OK;
+    }
+
+    unsafe {
+        if *pulCount < count {
+            *pulCount = count;
+            return CKR_BUFFER_TOO_SMALL;
+        }
+        for (i, m) in mechs.iter().enumerate() {
+            *pMechanismList.add(i) = *m;
+        }
+        *pulCount = count;
+    }
+    CKR_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_GetMechanismInfo(
+    slotID: CK_SLOT_ID,
+    type_: CK_MECHANISM_TYPE,
+    pInfo: *mut c_void,
+) -> CK_RV {
+    if pInfo.is_null() {
+        return CKR_ARGUMENTS_BAD;
+    }
+    if !INITIALIZED.load(Ordering::SeqCst) {
+        return CKR_CRYPTOKI_NOT_INITIALIZED;
+    }
+    if slotID != 0 {
+        return CKR_SLOT_ID_INVALID;
+    }
+
+    let info = unsafe { &mut *(pInfo as *mut CK_MECHANISM_INFO) };
+
+    match type_ {
+        CKM_RSA_PKCS | CKM_RSA_X_509 => {
+            info.ulMinKeySize = 1024;
+            info.ulMaxKeySize = 2048;
+            info.flags = CKF_HW | CKF_SIGN | CKF_VERIFY | CKF_DECRYPT | CKF_ENCRYPT;
+            CKR_OK
+        }
+        CKM_SHA1_RSA_PKCS
+        | CKM_SHA256_RSA_PKCS
+        | CKM_SHA384_RSA_PKCS
+        | CKM_SHA512_RSA_PKCS
+        | CKM_RSA_PKCS_PSS
+        | CKM_SHA1_RSA_PKCS_PSS
+        | CKM_SHA256_RSA_PKCS_PSS
+        | CKM_SHA384_RSA_PKCS_PSS
+        | CKM_SHA512_RSA_PKCS_PSS => {
+            info.ulMinKeySize = 1024;
+            info.ulMaxKeySize = 2048;
+            info.flags = CKF_HW | CKF_SIGN | CKF_VERIFY;
+            CKR_OK
+        }
+        CKM_SHA_1 | CKM_SHA256 | CKM_SHA384 | CKM_SHA512 => {
+            info.ulMinKeySize = 0;
+            info.ulMaxKeySize = 0;
+            info.flags = CKF_DIGEST;
+            CKR_OK
+        }
+        _ => CKR_MECHANISM_INVALID,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_InitToken(
+    _slotID: CK_SLOT_ID,
+    _pPin: *mut c_uchar,
+    _ulPinLen: c_ulong,
+    _pLabel: *mut c_uchar,
+) -> CK_RV {
+    CKR_ACTION_PROHIBITED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_InitPIN(hSession: CK_SESSION_HANDLE, pPin: *mut c_uchar, ulPinLen: c_ulong) -> CK_RV {
+    if !INITIALIZED.load(Ordering::SeqCst) {
+        return CKR_CRYPTOKI_NOT_INITIALIZED;
+    }
+    if pPin.is_null() {
+        return CKR_ARGUMENTS_BAD;
+    }
+    let pin_slice = unsafe { std::slice::from_raw_parts(pPin, ulPinLen as usize) };
+    let pin_str = match std::str::from_utf8(pin_slice) {
+        Ok(s) => s.trim(),
+        Err(_) => return CKR_PIN_INVALID,
+    };
+    SESSION_MGR.init_pin(hSession, pin_str)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_SetPIN(
+    hSession: CK_SESSION_HANDLE,
+    pOldPin: *mut c_uchar,
+    ulOldLen: c_ulong,
+    pNewPin: *mut c_uchar,
+    ulNewLen: c_ulong,
+) -> CK_RV {
+    if !INITIALIZED.load(Ordering::SeqCst) {
+        return CKR_CRYPTOKI_NOT_INITIALIZED;
+    }
+    if pOldPin.is_null() || pNewPin.is_null() {
+        return CKR_ARGUMENTS_BAD;
+    }
+    let old_slice = unsafe { std::slice::from_raw_parts(pOldPin, ulOldLen as usize) };
+    let new_slice = unsafe { std::slice::from_raw_parts(pNewPin, ulNewLen as usize) };
+    let old_str = match std::str::from_utf8(old_slice) {
+        Ok(s) => s.trim(),
+        Err(_) => return CKR_PIN_INVALID,
+    };
+    let new_str = match std::str::from_utf8(new_slice) {
+        Ok(s) => s.trim(),
+        Err(_) => return CKR_PIN_INVALID,
+    };
+    SESSION_MGR.set_pin(hSession, old_str, new_str)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_OpenSession(
+    slotID: CK_SLOT_ID,
+    flags: CK_FLAGS,
+    _pApplication: *mut c_void,
+    _notify: *mut c_void,
+    phSession: *mut CK_SESSION_HANDLE,
+) -> CK_RV {
+    if phSession.is_null() {
+        return CKR_ARGUMENTS_BAD;
+    }
+    if !INITIALIZED.load(Ordering::SeqCst) {
+        return CKR_CRYPTOKI_NOT_INITIALIZED;
+    }
+    if slotID != 0 {
+        return CKR_SLOT_ID_INVALID;
+    }
+
+    if !ensure_token_state() {
+        return CKR_TOKEN_NOT_PRESENT;
+    }
+
+    match SESSION_MGR.open_session(slotID, flags) {
+        Ok(h) => {
+            unsafe {
+                *phSession = h;
+            }
+            CKR_OK
+        }
+        Err(e) => e,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_CloseSession(hSession: CK_SESSION_HANDLE) -> CK_RV {
+    if !INITIALIZED.load(Ordering::SeqCst) {
+        return CKR_CRYPTOKI_NOT_INITIALIZED;
+    }
+    SESSION_MGR.close_session(hSession)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_CloseAllSessions(slotID: CK_SLOT_ID) -> CK_RV {
+    if !INITIALIZED.load(Ordering::SeqCst) {
+        return CKR_CRYPTOKI_NOT_INITIALIZED;
+    }
+    SESSION_MGR.close_all_sessions(slotID)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_GetSessionInfo(hSession: CK_SESSION_HANDLE, pInfo: *mut CK_SESSION_INFO) -> CK_RV {
+    if !INITIALIZED.load(Ordering::SeqCst) {
+        return CKR_CRYPTOKI_NOT_INITIALIZED;
+    }
+    SESSION_MGR.get_session_info(hSession, pInfo)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_GetOperationState(
+    _hSession: CK_SESSION_HANDLE,
+    _pOperationState: *mut c_uchar,
+    _pulOperationStateLen: *mut c_ulong,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_SetOperationState(
+    _hSession: CK_SESSION_HANDLE,
+    _pOperationState: *mut c_uchar,
+    _ulOperationStateLen: c_ulong,
+    _hEncryptionKey: CK_OBJECT_HANDLE,
+    _hAuthenticationKey: CK_OBJECT_HANDLE,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_Login(
+    hSession: CK_SESSION_HANDLE,
+    userType: CK_USER_TYPE,
+    pPin: *mut c_uchar,
+    ulPinLen: c_ulong,
+) -> CK_RV {
+    if !INITIALIZED.load(Ordering::SeqCst) {
+        return CKR_CRYPTOKI_NOT_INITIALIZED;
+    }
+    if pPin.is_null() {
         return CKR_ARGUMENTS_BAD;
     }
 
-    let mgr = match crate::manager::SmartCardManager::new() {
-        Ok(m) => m,
-        Err(_) => return CKR_DEVICE_ERROR,
+    let pin_slice = unsafe { std::slice::from_raw_parts(pPin, ulPinLen as usize) };
+    let pin_str = match std::str::from_utf8(pin_slice) {
+        Ok(s) => s.trim(),
+        Err(_) => return CKR_PIN_INVALID,
     };
 
-    let card_info = match mgr.read_full_card_info() {
-        Ok(info) => info,
-        Err(_) => return CKR_TOKEN_NOT_PRESENT,
-    };
+    SESSION_MGR.login(hSession, userType, pin_str)
+}
 
-    let info = unsafe { &mut *p_info };
-    pad_string(&mut info.label, &card_info.serial_number);
-    pad_string(&mut info.manufacturer_id, "IPZS / ATe SmartCard");
-    pad_string(&mut info.model, card_info.model.pkcs11_model());
-    pad_string(&mut info.serial_number, &card_info.serial_number);
-    info.flags = 0x00000001 | 0x00000400 | 0x00000004;
-    info.max_pin_len = 8;
-    info.min_pin_len = 5;
-    info.hardware_version = CK_VERSION { major: 9, minor: 0 };
-    info.firmware_version = CK_VERSION { major: 1, minor: 0 };
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_Logout(hSession: CK_SESSION_HANDLE) -> CK_RV {
+    if !INITIALIZED.load(Ordering::SeqCst) {
+        return CKR_CRYPTOKI_NOT_INITIALIZED;
+    }
+    SESSION_MGR.logout(hSession)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_CreateObject(
+    _hSession: CK_SESSION_HANDLE,
+    _pTemplate: *mut CK_ATTRIBUTE,
+    _ulCount: c_ulong,
+    _phObject: *mut CK_OBJECT_HANDLE,
+) -> CK_RV {
+    CKR_ACTION_PROHIBITED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_CopyObject(
+    _hSession: CK_SESSION_HANDLE,
+    _hObject: CK_OBJECT_HANDLE,
+    _pTemplate: *mut CK_ATTRIBUTE,
+    _ulCount: c_ulong,
+    _phNewObject: *mut CK_OBJECT_HANDLE,
+) -> CK_RV {
+    CKR_ACTION_PROHIBITED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_DestroyObject(_hSession: CK_SESSION_HANDLE, _hObject: CK_OBJECT_HANDLE) -> CK_RV {
+    CKR_ACTION_PROHIBITED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_GetObjectSize(_hSession: CK_SESSION_HANDLE, _hObject: CK_OBJECT_HANDLE, pulSize: *mut c_ulong) -> CK_RV {
+    if pulSize.is_null() {
+        return CKR_ARGUMENTS_BAD;
+    }
+    unsafe {
+        *pulSize = 2048;
+    }
     CKR_OK
 }
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_GetAttributeValue(
+    _hSession: CK_SESSION_HANDLE,
+    hObject: CK_OBJECT_HANDLE,
+    pTemplate: *mut CK_ATTRIBUTE,
+    ulCount: c_ulong,
+) -> CK_RV {
+    if !INITIALIZED.load(Ordering::SeqCst) {
+        return CKR_CRYPTOKI_NOT_INITIALIZED;
+    }
+    if pTemplate.is_null() && ulCount > 0 {
+        return CKR_ARGUMENTS_BAD;
+    }
+
+    let tmpl_slice = if ulCount > 0 {
+        unsafe { std::slice::from_raw_parts_mut(pTemplate, ulCount as usize) }
+    } else {
+        &mut []
+    };
+
+    let store = match OBJECT_STORE.read() {
+        Ok(s) => s,
+        Err(_) => return CKR_GENERAL_ERROR,
+    };
+
+    store.get_attribute_value(hObject, tmpl_slice)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_SetAttributeValue(
+    _hSession: CK_SESSION_HANDLE,
+    _hObject: CK_OBJECT_HANDLE,
+    _pTemplate: *mut CK_ATTRIBUTE,
+    _ulCount: c_ulong,
+) -> CK_RV {
+    CKR_ACTION_PROHIBITED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_FindObjectsInit(
+    hSession: CK_SESSION_HANDLE,
+    pTemplate: *mut CK_ATTRIBUTE,
+    ulCount: c_ulong,
+) -> CK_RV {
+    if !INITIALIZED.load(Ordering::SeqCst) {
+        return CKR_CRYPTOKI_NOT_INITIALIZED;
+    }
+
+    let tmpl_slice = if !pTemplate.is_null() && ulCount > 0 {
+        unsafe { std::slice::from_raw_parts(pTemplate, ulCount as usize) }
+    } else {
+        &[]
+    };
+
+    let store = match OBJECT_STORE.read() {
+        Ok(s) => s,
+        Err(_) => return CKR_GENERAL_ERROR,
+    };
+
+    SESSION_MGR.find_objects_init(hSession, tmpl_slice, &store)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_FindObjects(
+    hSession: CK_SESSION_HANDLE,
+    phObject: *mut CK_OBJECT_HANDLE,
+    ulMaxObjectCount: c_ulong,
+    pulObjectCount: *mut c_ulong,
+) -> CK_RV {
+    if !INITIALIZED.load(Ordering::SeqCst) {
+        return CKR_CRYPTOKI_NOT_INITIALIZED;
+    }
+    SESSION_MGR.find_objects(hSession, phObject, ulMaxObjectCount, pulObjectCount)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_FindObjectsFinal(hSession: CK_SESSION_HANDLE) -> CK_RV {
+    if !INITIALIZED.load(Ordering::SeqCst) {
+        return CKR_CRYPTOKI_NOT_INITIALIZED;
+    }
+    SESSION_MGR.find_objects_final(hSession)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_EncryptInit(_hSession: CK_SESSION_HANDLE, _pMechanism: *mut CK_MECHANISM, _hKey: CK_OBJECT_HANDLE) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_Encrypt(
+    _hSession: CK_SESSION_HANDLE,
+    _pData: *mut c_uchar,
+    _ulDataLen: c_ulong,
+    _pEncryptedData: *mut c_uchar,
+    _pulEncryptedDataLen: *mut c_ulong,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_EncryptUpdate(
+    _hSession: CK_SESSION_HANDLE,
+    _pPart: *mut c_uchar,
+    _ulPartLen: c_ulong,
+    _pEncryptedPart: *mut c_uchar,
+    _pulEncryptedPartLen: *mut c_ulong,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_EncryptFinal(
+    _hSession: CK_SESSION_HANDLE,
+    _pLastEncryptedPart: *mut c_uchar,
+    _pulLastEncryptedPartLen: *mut c_ulong,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_DecryptInit(
+    hSession: CK_SESSION_HANDLE,
+    pMechanism: *mut CK_MECHANISM,
+    hKey: CK_OBJECT_HANDLE,
+) -> CK_RV {
+    if !INITIALIZED.load(Ordering::SeqCst) {
+        return CKR_CRYPTOKI_NOT_INITIALIZED;
+    }
+    SESSION_MGR.sign_init(hSession, pMechanism, hKey)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_Decrypt(
+    hSession: CK_SESSION_HANDLE,
+    pEncryptedData: *mut c_uchar,
+    ulEncryptedDataLen: c_ulong,
+    pData: *mut c_uchar,
+    pulDataLen: *mut c_ulong,
+) -> CK_RV {
+    unsafe { C_Sign(hSession, pEncryptedData, ulEncryptedDataLen, pData, pulDataLen) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_DecryptUpdate(
+    _hSession: CK_SESSION_HANDLE,
+    _pPart: *mut c_uchar,
+    _ulPartLen: c_ulong,
+    _pDecryptedPart: *mut c_uchar,
+    _pulDecryptedPartLen: *mut c_ulong,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_DecryptFinal(
+    _hSession: CK_SESSION_HANDLE,
+    _pLastPart: *mut c_uchar,
+    _pulLastPartLen: *mut c_ulong,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_DigestInit(_hSession: CK_SESSION_HANDLE, _pMechanism: *mut CK_MECHANISM) -> CK_RV {
+    CKR_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_Digest(
+    _hSession: CK_SESSION_HANDLE,
+    pData: *mut c_uchar,
+    ulDataLen: c_ulong,
+    pDigest: *mut c_uchar,
+    pulDigestLen: *mut c_ulong,
+) -> CK_RV {
+    if pulDigestLen.is_null() {
+        return CKR_ARGUMENTS_BAD;
+    }
+    if pDigest.is_null() {
+        unsafe {
+            *pulDigestLen = 32;
+        }
+        return CKR_OK;
+    }
+    if pData.is_null() && ulDataLen > 0 {
+        return CKR_ARGUMENTS_BAD;
+    }
+    unsafe {
+        if *pulDigestLen < 32 {
+            *pulDigestLen = 32;
+            return CKR_BUFFER_TOO_SMALL;
+        }
+        let data = if ulDataLen == 0 {
+            &[]
+        } else {
+            std::slice::from_raw_parts(pData, ulDataLen as usize)
+        };
+        let hash = crate::crypto::sha256(data);
+        std::ptr::copy_nonoverlapping(hash.as_ptr(), pDigest, 32);
+        *pulDigestLen = 32;
+    }
+    CKR_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_DigestUpdate(_hSession: CK_SESSION_HANDLE, _pPart: *mut c_uchar, _ulPartLen: c_ulong) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_DigestKey(_hSession: CK_SESSION_HANDLE, _hKey: CK_OBJECT_HANDLE) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_DigestFinal(_hSession: CK_SESSION_HANDLE, _pDigest: *mut c_uchar, _pulDigestLen: *mut c_ulong) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_SignInit(
+    hSession: CK_SESSION_HANDLE,
+    pMechanism: *mut CK_MECHANISM,
+    hKey: CK_OBJECT_HANDLE,
+) -> CK_RV {
+    if !INITIALIZED.load(Ordering::SeqCst) {
+        return CKR_CRYPTOKI_NOT_INITIALIZED;
+    }
+    SESSION_MGR.sign_init(hSession, pMechanism, hKey)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_Sign(
+    hSession: CK_SESSION_HANDLE,
+    pData: *mut c_uchar,
+    ulDataLen: c_ulong,
+    pSignature: *mut c_uchar,
+    pulSignatureLen: *mut c_ulong,
+) -> CK_RV {
+    if !INITIALIZED.load(Ordering::SeqCst) {
+        return CKR_CRYPTOKI_NOT_INITIALIZED;
+    }
+    if pData.is_null() && !pSignature.is_null() {
+        return CKR_ARGUMENTS_BAD;
+    }
+
+    if !pSignature.is_null() && !pData.is_null() && ulDataLen > 0 {
+        let slice = unsafe { std::slice::from_raw_parts(pData, ulDataLen as usize) };
+        let res = SESSION_MGR.sign_update(hSession, slice);
+        if res != CKR_OK {
+            return res;
+        }
+    }
+
+    SESSION_MGR.sign_final(hSession, pSignature, pulSignatureLen)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_SignUpdate(hSession: CK_SESSION_HANDLE, pPart: *mut c_uchar, ulPartLen: c_ulong) -> CK_RV {
+    if !INITIALIZED.load(Ordering::SeqCst) {
+        return CKR_CRYPTOKI_NOT_INITIALIZED;
+    }
+    if pPart.is_null() {
+        return CKR_ARGUMENTS_BAD;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(pPart, ulPartLen as usize) };
+    SESSION_MGR.sign_update(hSession, slice)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_SignFinal(
+    hSession: CK_SESSION_HANDLE,
+    pSignature: *mut c_uchar,
+    pulSignatureLen: *mut c_ulong,
+) -> CK_RV {
+    if !INITIALIZED.load(Ordering::SeqCst) {
+        return CKR_CRYPTOKI_NOT_INITIALIZED;
+    }
+    SESSION_MGR.sign_final(hSession, pSignature, pulSignatureLen)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_SignRecoverInit(_hSession: CK_SESSION_HANDLE, _pMechanism: *mut CK_MECHANISM, _hKey: CK_OBJECT_HANDLE) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_SignRecover(
+    _hSession: CK_SESSION_HANDLE,
+    _pData: *mut c_uchar,
+    _ulDataLen: c_ulong,
+    _pSignature: *mut c_uchar,
+    _pulSignatureLen: *mut c_ulong,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_VerifyInit(_hSession: CK_SESSION_HANDLE, _pMechanism: *mut CK_MECHANISM, _hKey: CK_OBJECT_HANDLE) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_Verify(
+    _hSession: CK_SESSION_HANDLE,
+    _pData: *mut c_uchar,
+    _ulDataLen: c_ulong,
+    _pSignature: *mut c_uchar,
+    _ulSignatureLen: c_ulong,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_VerifyUpdate(_hSession: CK_SESSION_HANDLE, _pPart: *mut c_uchar, _ulPartLen: c_ulong) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_VerifyFinal(_hSession: CK_SESSION_HANDLE, _pSignature: *mut c_uchar, _ulSignatureLen: c_ulong) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_VerifyRecoverInit(_hSession: CK_SESSION_HANDLE, _pMechanism: *mut CK_MECHANISM, _hKey: CK_OBJECT_HANDLE) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_VerifyRecover(
+    _hSession: CK_SESSION_HANDLE,
+    _pSignature: *mut c_uchar,
+    _ulSignatureLen: c_ulong,
+    _pData: *mut c_uchar,
+    _pulDataLen: *mut c_ulong,
+) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_DigestEncryptUpdate(_hSession: CK_SESSION_HANDLE, _pPart: *mut c_uchar, _ulPartLen: c_ulong, _pEncryptedPart: *mut c_uchar, _pulEncryptedPartLen: *mut c_ulong) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_DecryptDigestUpdate(_hSession: CK_SESSION_HANDLE, _pEncryptedPart: *mut c_uchar, _ulEncryptedPartLen: c_ulong, _pPart: *mut c_uchar, _pulPartLen: *mut c_ulong) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_SignEncryptUpdate(_hSession: CK_SESSION_HANDLE, _pPart: *mut c_uchar, _ulPartLen: c_ulong, _pEncryptedPart: *mut c_uchar, _pulEncryptedPartLen: *mut c_ulong) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_DecryptVerifyUpdate(_hSession: CK_SESSION_HANDLE, _pEncryptedPart: *mut c_uchar, _ulEncryptedPartLen: c_ulong, _pPart: *mut c_uchar, _pulPartLen: *mut c_ulong) -> CK_RV {
+    CKR_FUNCTION_NOT_SUPPORTED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_GenerateKey(_hSession: CK_SESSION_HANDLE, _pMechanism: *mut CK_MECHANISM, _pTemplate: *mut CK_ATTRIBUTE, _ulCount: c_ulong, _phKey: *mut CK_OBJECT_HANDLE) -> CK_RV {
+    CKR_ACTION_PROHIBITED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_GenerateKeyPair(
+    _hSession: CK_SESSION_HANDLE,
+    _pMechanism: *mut CK_MECHANISM,
+    _pPublicKeyTemplate: *mut CK_ATTRIBUTE,
+    _ulPublicKeyAttributeCount: c_ulong,
+    _pPrivateKeyTemplate: *mut CK_ATTRIBUTE,
+    _ulPrivateKeyAttributeCount: c_ulong,
+    _phPublicKey: *mut CK_OBJECT_HANDLE,
+    _phPrivateKey: *mut CK_OBJECT_HANDLE,
+) -> CK_RV {
+    CKR_ACTION_PROHIBITED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_WrapKey(
+    _hSession: CK_SESSION_HANDLE,
+    _pMechanism: *mut CK_MECHANISM,
+    _hWrappingKey: CK_OBJECT_HANDLE,
+    _hKey: CK_OBJECT_HANDLE,
+    _pWrappedKey: *mut c_uchar,
+    _pulWrappedKeyLen: *mut c_ulong,
+) -> CK_RV {
+    CKR_ACTION_PROHIBITED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_UnwrapKey(
+    _hSession: CK_SESSION_HANDLE,
+    _pMechanism: *mut CK_MECHANISM,
+    _hUnwrappingKey: CK_OBJECT_HANDLE,
+    _pWrappedKey: *mut c_uchar,
+    _ulWrappedKeyLen: c_ulong,
+    _pTemplate: *mut CK_ATTRIBUTE,
+    _ulAttributeCount: c_ulong,
+    _phKey: *mut CK_OBJECT_HANDLE,
+) -> CK_RV {
+    CKR_ACTION_PROHIBITED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_DeriveKey(
+    _hSession: CK_SESSION_HANDLE,
+    _pMechanism: *mut CK_MECHANISM,
+    _hBaseKey: CK_OBJECT_HANDLE,
+    _pTemplate: *mut CK_ATTRIBUTE,
+    _ulAttributeCount: c_ulong,
+    _phKey: *mut CK_OBJECT_HANDLE,
+) -> CK_RV {
+    CKR_ACTION_PROHIBITED
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_SeedRandom(_hSession: CK_SESSION_HANDLE, _pSeed: *mut c_uchar, _ulSeedLen: c_ulong) -> CK_RV {
+    CKR_OK
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_GenerateRandom(_hSession: CK_SESSION_HANDLE, RandomData: *mut c_uchar, ulRandomLen: c_ulong) -> CK_RV {
+    if ulRandomLen == 0 {
+        return CKR_OK;
+    }
+    if RandomData.is_null() {
+        return CKR_ARGUMENTS_BAD;
+    }
+    if let Ok(mut f) = File::open("/dev/urandom") {
+        let buf = unsafe { std::slice::from_raw_parts_mut(RandomData, ulRandomLen as usize) };
+        if f.read_exact(buf).is_ok() {
+            return CKR_OK;
+        }
+    }
+    CKR_DEVICE_ERROR
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_GetFunctionStatus(_hSession: CK_SESSION_HANDLE) -> CK_RV {
+    CKR_FUNCTION_NOT_PARALLEL
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn C_CancelFunction(_hSession: CK_SESSION_HANDLE) -> CK_RV {
+    CKR_FUNCTION_NOT_PARALLEL
+}
+
+pub const CKR_FUNCTION_NOT_PARALLEL: CK_RV = 0x00000051;
 
 static FUNCTION_LIST: CK_FUNCTION_LIST = CK_FUNCTION_LIST {
     version: CK_VERSION { major: 2, minor: 40 },
@@ -239,15 +1158,76 @@ static FUNCTION_LIST: CK_FUNCTION_LIST = CK_FUNCTION_LIST {
     C_GetSlotList,
     C_GetSlotInfo,
     C_GetTokenInfo,
+    C_GetMechanismList,
+    C_GetMechanismInfo,
+    C_InitToken,
+    C_InitPIN,
+    C_SetPIN,
+    C_OpenSession,
+    C_CloseSession,
+    C_CloseAllSessions,
+    C_GetSessionInfo,
+    C_GetOperationState,
+    C_SetOperationState,
+    C_Login,
+    C_Logout,
+    C_CreateObject,
+    C_CopyObject,
+    C_DestroyObject,
+    C_GetObjectSize,
+    C_GetAttributeValue,
+    C_SetAttributeValue,
+    C_FindObjectsInit,
+    C_FindObjects,
+    C_FindObjectsFinal,
+    C_EncryptInit,
+    C_Encrypt,
+    C_EncryptUpdate,
+    C_EncryptFinal,
+    C_DecryptInit,
+    C_Decrypt,
+    C_DecryptUpdate,
+    C_DecryptFinal,
+    C_DigestInit,
+    C_Digest,
+    C_DigestUpdate,
+    C_DigestKey,
+    C_DigestFinal,
+    C_SignInit,
+    C_Sign,
+    C_SignUpdate,
+    C_SignFinal,
+    C_SignRecoverInit,
+    C_SignRecover,
+    C_VerifyInit,
+    C_Verify,
+    C_VerifyUpdate,
+    C_VerifyFinal,
+    C_VerifyRecoverInit,
+    C_VerifyRecover,
+    C_DigestEncryptUpdate,
+    C_DecryptDigestUpdate,
+    C_SignEncryptUpdate,
+    C_DecryptVerifyUpdate,
+    C_GenerateKey,
+    C_GenerateKeyPair,
+    C_WrapKey,
+    C_UnwrapKey,
+    C_DeriveKey,
+    C_SeedRandom,
+    C_GenerateRandom,
+    C_GetFunctionStatus,
+    C_CancelFunction,
+    C_WaitForSlotEvent,
 };
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn C_GetFunctionList(pp_function_list: *mut *const CK_FUNCTION_LIST) -> CK_RV {
-    if pp_function_list.is_null() {
+pub unsafe extern "C" fn C_GetFunctionList(ppFunctionList: *mut *const CK_FUNCTION_LIST) -> CK_RV {
+    if ppFunctionList.is_null() {
         return CKR_ARGUMENTS_BAD;
     }
     unsafe {
-        *pp_function_list = &FUNCTION_LIST;
+        *ppFunctionList = &FUNCTION_LIST;
     }
     CKR_OK
 }

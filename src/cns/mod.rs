@@ -81,6 +81,56 @@ impl PersonalData {
 
         Ok(data)
     }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        [
+            self.emettitore.as_str(),
+            self.data_emissione.as_str(),
+            self.data_scadenza.as_str(),
+            self.cognome.as_str(),
+            self.nome.as_str(),
+            self.data_nascita.as_str(),
+            self.sesso.as_str(),
+            self.statura.as_str(),
+            self.codice_fiscale.as_str(),
+            self.cittadinanza.as_str(),
+            self.comune_nascita.as_str(),
+            self.stato_estero_nascita.as_str(),
+            self.estremi_atto_nascita.as_str(),
+            self.comune_residenza.as_str(),
+            self.indirizzo_residenza.as_str(),
+            self.non_valido_espatrio.as_str(),
+        ]
+        .join("\x1F")
+        .into_bytes()
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> Option<Self> {
+        let s = std::str::from_utf8(raw).ok()?;
+        let parts: Vec<&str> = s.split('\x1F').collect();
+        if parts.len() < 16 {
+            return None;
+        }
+        Some(Self {
+            raw_header_len: 0,
+            emettitore: parts[0].to_string(),
+            data_emissione: parts[1].to_string(),
+            data_scadenza: parts[2].to_string(),
+            cognome: parts[3].to_string(),
+            nome: parts[4].to_string(),
+            data_nascita: parts[5].to_string(),
+            sesso: parts[6].to_string(),
+            statura: parts[7].to_string(),
+            codice_fiscale: parts[8].to_string(),
+            cittadinanza: parts[9].to_string(),
+            comune_nascita: parts[10].to_string(),
+            stato_estero_nascita: parts[11].to_string(),
+            estremi_atto_nascita: parts[12].to_string(),
+            comune_residenza: parts[13].to_string(),
+            indirizzo_residenza: parts[14].to_string(),
+            non_valido_espatrio: parts[15].to_string(),
+        })
+    }
 }
 
 impl fmt::Display for PersonalData {
@@ -130,6 +180,31 @@ impl PersonalDataExtra {
         }
 
         Ok(data)
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        [
+            self.ente_rilascio.as_str(),
+            self.categoria_ginevra.as_str(),
+            self.matricola.as_str(),
+            self.titolarita_pensione.as_str(),
+        ]
+        .join("\x1F")
+        .into_bytes()
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> Option<Self> {
+        let s = std::str::from_utf8(raw).ok()?;
+        let parts: Vec<&str> = s.split('\x1F').collect();
+        if parts.len() < 4 {
+            return None;
+        }
+        Some(Self {
+            ente_rilascio: parts[0].to_string(),
+            categoria_ginevra: parts[1].to_string(),
+            matricola: parts[2].to_string(),
+            titolarita_pensione: parts[3].to_string(),
+        })
     }
 }
 
@@ -204,6 +279,47 @@ impl PersonalDataVar {
         }
 
         Ok(data)
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        [
+            self.segni_particolari.as_str(),
+            self.note.as_str(),
+            self.grado.as_str(),
+            self.anzianita_assoluta.as_str(),
+            self.anzianita_grado.as_str(),
+            self.ruolo_ufficiali.as_str(),
+            self.specializzazione_settore.as_str(),
+            self.specializzazione_impiego.as_str(),
+            self.incarico_attuale.as_str(),
+            self.ente_reparto.as_str(),
+            self.categoria.as_str(),
+            self.ente.as_str(),
+        ]
+        .join("\x1F")
+        .into_bytes()
+    }
+
+    pub fn from_bytes(raw: &[u8]) -> Option<Self> {
+        let s = std::str::from_utf8(raw).ok()?;
+        let parts: Vec<&str> = s.split('\x1F').collect();
+        if parts.len() < 12 {
+            return None;
+        }
+        Some(Self {
+            segni_particolari: parts[0].to_string(),
+            note: parts[1].to_string(),
+            grado: parts[2].to_string(),
+            anzianita_assoluta: parts[3].to_string(),
+            anzianita_grado: parts[4].to_string(),
+            ruolo_ufficiali: parts[5].to_string(),
+            specializzazione_settore: parts[6].to_string(),
+            specializzazione_impiego: parts[7].to_string(),
+            incarico_attuale: parts[8].to_string(),
+            ente_reparto: parts[9].to_string(),
+            categoria: parts[10].to_string(),
+            ente: parts[11].to_string(),
+        })
     }
 }
 

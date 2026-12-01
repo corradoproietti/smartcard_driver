@@ -1,0 +1,3 @@
+# Modulo PKCS#11 nativo per Smart Card Modello ATe & CNS
+module: /usr/local/lib/pkcs11/libate_pkcs11.so
+critical: no

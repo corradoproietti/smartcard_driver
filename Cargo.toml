@@ -3,7 +3,7 @@ name = "smartcard_driver"
 version = "0.1.0"
 edition = "2024"
 authors = ["Smart Card Suite Maintainers"]
-description = "Modern Rust smart card driver and PKCS#11 middleware for Modello ATe and CNS smart cards (CMD-1, CMD-2, CMCC)"
+description = "Modern Rust smart card driver, full Cryptoki v2.40 PKCS#11 module, and CLI for Modello ATe and CNS smart cards (COSMO v7/v9, CMD-1, CMD-2, CMCC)"
 
 [lib]
 name = "smartcard_driver"

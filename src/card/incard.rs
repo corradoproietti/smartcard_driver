@@ -2,7 +2,6 @@
 
 use crate::apdu::{CommandApdu, StatusWord};
 use crate::card::{CardDriver, CardModel, PinType};
-use crate::cns::{PersonalData, PersonalDataExtra, PersonalDataVar};
 use crate::pcsc::{CardConnection, PcscError};
 
 pub struct IncardDriver {
@@ -58,48 +57,6 @@ impl CardDriver for IncardDriver {
             .map(|&b| b as char)
             .collect();
         Ok(clean_str)
-    }
-
-    fn read_personal_data(&self, conn: &CardConnection) -> Result<PersonalData, PcscError> {
-        let path = [0x11, 0x00, 0x11, 0x02];
-        let resp = conn.select_path_from_mf(&path)?;
-        if !resp.is_success() {
-            return Err(PcscError::ApduError(format!(
-                "Selezione EF.DatiPersonali fallita: {}",
-                resp.status
-            )));
-        }
-
-        let raw = conn.read_full_ef()?;
-        PersonalData::parse(&raw).map_err(|e| PcscError::ApduError(e.to_string()))
-    }
-
-    fn read_personal_data_extra(&self, conn: &CardConnection) -> Result<PersonalDataExtra, PcscError> {
-        let path = [0x12, 0x00, 0x12, 0x01];
-        let resp = conn.select_path_from_mf(&path)?;
-        if !resp.is_success() {
-            return Err(PcscError::ApduError(format!(
-                "Selezione EF.DatiAggiuntivi fallita: {}",
-                resp.status
-            )));
-        }
-
-        let raw = conn.read_full_ef()?;
-        PersonalDataExtra::parse(&raw).map_err(|e| PcscError::ApduError(e.to_string()))
-    }
-
-    fn read_personal_data_var(&self, conn: &CardConnection) -> Result<PersonalDataVar, PcscError> {
-        let path = [0x12, 0x00, 0x12, 0x03];
-        let resp = conn.select_path_from_mf(&path)?;
-        if !resp.is_success() {
-            return Err(PcscError::ApduError(format!(
-                "Selezione EF.DatiVariabili fallita: {}",
-                resp.status
-            )));
-        }
-
-        let raw = conn.read_full_ef()?;
-        PersonalDataVar::parse(&raw).map_err(|e| PcscError::ApduError(e.to_string()))
     }
 
     fn verify_pin(&self, conn: &CardConnection, pin_type: PinType, pin: &str) -> Result<StatusWord, PcscError> {

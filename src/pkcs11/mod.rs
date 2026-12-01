@@ -6,7 +6,7 @@ pub mod pin_prompt;
 pub mod session;
 pub mod types;
 
-use std::ffi::{c_uchar, c_ulong, c_void};
+use std::ffi::{c_uchar, c_ulong, c_void, CString};
 use std::fs::File;
 use std::io::Read;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,7 +19,23 @@ use self::session::{instantiate_driver, SessionManager};
 use self::types::*;
 use crate::card::{detect_card_model, PinType};
 use crate::crypto::asn1::ParsedCertificate;
-use crate::pcsc::PcscContext;
+use crate::pcsc::{
+    cancel_context_handle, PcscContext, ScardReaderState, MAX_ATR_SIZE, SCARD_E_TIMEOUT,
+    SCARD_INFINITE, SCARD_PNP_NOTIFICATION, SCARD_STATE_CHANGED, SCARD_STATE_PRESENT,
+    SCARD_STATE_UNAWARE,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReaderStateEntry {
+    name: String,
+    present: bool,
+    atr: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct SlotSnapshot {
+    entries: Vec<ReaderStateEntry>,
+}
 
 static INITIALIZED: AtomicBool = AtomicBool::new(false);
 static SESSION_MGR: LazyLock<SessionManager> = LazyLock::new(SessionManager::new);
@@ -28,6 +44,105 @@ static TOKEN_SERIAL: LazyLock<RwLock<String>> = LazyLock::new(|| RwLock::new(Str
 static TOKEN_MODEL: LazyLock<RwLock<String>> = LazyLock::new(|| RwLock::new(String::from("ATe (OBC)")));
 static READER_NAME: LazyLock<RwLock<String>> = LazyLock::new(|| RwLock::new(String::from("Smart Card Reader Slot 0")));
 static LAST_PRESENT_CHECK: LazyLock<Mutex<Option<Instant>>> = LazyLock::new(|| Mutex::new(None));
+static LAST_SLOT_SNAPSHOT: LazyLock<Mutex<Option<SlotSnapshot>>> = LazyLock::new(|| Mutex::new(None));
+static ACTIVE_WAIT_CTX: LazyLock<Mutex<c_ulong>> = LazyLock::new(|| Mutex::new(0));
+
+struct WaitCtxGuard;
+
+impl WaitCtxGuard {
+    fn arm(handle: c_ulong) -> Self {
+        if let Ok(mut guard) = ACTIVE_WAIT_CTX.lock() {
+            *guard = handle;
+        }
+        Self
+    }
+}
+
+impl Drop for WaitCtxGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = ACTIVE_WAIT_CTX.lock() {
+            *guard = 0;
+        }
+    }
+}
+
+fn cancel_active_slot_wait() {
+    if let Ok(guard) = ACTIVE_WAIT_CTX.lock() {
+        if *guard != 0 {
+            let _ = cancel_context_handle(*guard);
+        }
+    }
+}
+
+fn collect_slot_snapshot(ctx: &PcscContext) -> (SlotSnapshot, Vec<c_ulong>) {
+    let readers = ctx.list_readers().unwrap_or_default();
+    if readers.is_empty() {
+        return (SlotSnapshot { entries: Vec::new() }, Vec::new());
+    }
+
+    let mut valid_names = Vec::with_capacity(readers.len());
+    let mut c_names = Vec::with_capacity(readers.len());
+    for name in readers {
+        if let Ok(c_name) = CString::new(name.as_str()) {
+            valid_names.push(name);
+            c_names.push(c_name);
+        }
+    }
+
+    let mut states: Vec<ScardReaderState> = c_names
+        .iter()
+        .map(|c_name| ScardReaderState {
+            sz_reader: c_name.as_ptr(),
+            dw_current_state: SCARD_STATE_UNAWARE,
+            ..Default::default()
+        })
+        .collect();
+
+    let _ = ctx.get_status_change(0, &mut states);
+
+    let mut entries = Vec::with_capacity(states.len());
+    let mut raw_states = Vec::with_capacity(states.len());
+    for (name, st) in valid_names.into_iter().zip(states.iter()) {
+        let present = (st.dw_event_state & SCARD_STATE_PRESENT) != 0;
+        let atr_len = if present {
+            (st.cb_atr as usize).min(MAX_ATR_SIZE)
+        } else {
+            0
+        };
+        entries.push(ReaderStateEntry {
+            name,
+            present,
+            atr: st.rgb_atr[..atr_len].to_vec(),
+        });
+        raw_states.push(st.dw_event_state & !SCARD_STATE_CHANGED);
+    }
+
+    (SlotSnapshot { entries }, raw_states)
+}
+
+fn invalidate_cached_token_state() {
+    if let Ok(mut guard) = LAST_PRESENT_CHECK.lock() {
+        *guard = None;
+    }
+    SESSION_MGR.clear_token_login();
+    if let Ok(mut store) = OBJECT_STORE.write() {
+        store.clear();
+    }
+    if let Ok(mut s) = TOKEN_SERIAL.write() {
+        *s = String::from("ATE-CNS");
+    }
+}
+
+fn refresh_slot_snapshot_baseline() {
+    if let Ok(ctx) = PcscContext::establish() {
+        let (snap, _) = collect_slot_snapshot(&ctx);
+        if let Ok(mut guard) = LAST_SLOT_SNAPSHOT.lock() {
+            *guard = Some(snap);
+        }
+    } else if let Ok(mut guard) = LAST_SLOT_SNAPSHOT.lock() {
+        *guard = None;
+    }
+}
 
 fn init_token_objects() {
     let pcsc_ctx = match PcscContext::establish() {
@@ -253,6 +368,7 @@ pub unsafe extern "C" fn C_Initialize(_pInitArgs: *mut c_void) -> CK_RV {
     }
 
     init_token_objects();
+    refresh_slot_snapshot_baseline();
     CKR_OK
 }
 
@@ -262,7 +378,12 @@ pub unsafe extern "C" fn C_Finalize(_pReserved: *mut c_void) -> CK_RV {
     if !INITIALIZED.swap(false, Ordering::SeqCst) {
         return CKR_CRYPTOKI_NOT_INITIALIZED;
     }
+    cancel_active_slot_wait();
     SESSION_MGR.close_all_sessions(0);
+    if let Ok(mut guard) = LAST_SLOT_SNAPSHOT.lock() {
+        *guard = None;
+    }
+    invalidate_cached_token_state();
     CKR_OK
 }
 
@@ -393,8 +514,132 @@ pub unsafe extern "C" fn C_GetTokenInfo(slotID: CK_SLOT_ID, pInfo: *mut CK_TOKEN
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn C_WaitForSlotEvent(_flags: CK_FLAGS, _pSlot: *mut CK_SLOT_ID, _pReserved: *mut c_void) -> CK_RV {
-    CKR_FUNCTION_NOT_SUPPORTED
+pub unsafe extern "C" fn C_WaitForSlotEvent(flags: CK_FLAGS, pSlot: *mut CK_SLOT_ID, pReserved: *mut c_void) -> CK_RV {
+    if !INITIALIZED.load(Ordering::SeqCst) {
+        return CKR_CRYPTOKI_NOT_INITIALIZED;
+    }
+    if pSlot.is_null() || !pReserved.is_null() {
+        return CKR_ARGUMENTS_BAD;
+    }
+    if flags != 0 && flags != CKF_DONT_BLOCK {
+        return CKR_ARGUMENTS_BAD;
+    }
+
+    let ctx = match PcscContext::establish() {
+        Ok(c) => c,
+        Err(_) => return CKR_FUNCTION_FAILED,
+    };
+
+    let (mut current_snap, mut current_raw_states) = collect_slot_snapshot(&ctx);
+    let baseline = {
+        let mut guard = match LAST_SLOT_SNAPSHOT.lock() {
+            Ok(g) => g,
+            Err(_) => return CKR_FUNCTION_FAILED,
+        };
+        match guard.as_ref() {
+            Some(prev) if *prev != current_snap => {
+                *guard = Some(current_snap);
+                drop(guard);
+                invalidate_cached_token_state();
+                unsafe {
+                    *pSlot = 0;
+                }
+                return CKR_OK;
+            }
+            Some(prev) => prev.clone(),
+            None => {
+                *guard = Some(current_snap.clone());
+                current_snap.clone()
+            }
+        }
+    };
+
+    if (flags & CKF_DONT_BLOCK) != 0 {
+        return CKR_NO_EVENT;
+    }
+
+    // Assicura che _wait_guard venga distrutto (azzerando ACTIVE_WAIT_CTX) prima del drop di ctx
+    let _wait_guard = WaitCtxGuard::arm(ctx.raw_handle());
+    if !INITIALIZED.load(Ordering::SeqCst) {
+        return CKR_CRYPTOKI_NOT_INITIALIZED;
+    }
+
+    let pnp_cstr = CString::new(SCARD_PNP_NOTIFICATION).expect("Costante PnP valida");
+    let mut pnp_known_state = SCARD_STATE_UNAWARE;
+    let mut pnp_probe = [ScardReaderState {
+        sz_reader: pnp_cstr.as_ptr(),
+        dw_current_state: SCARD_STATE_UNAWARE,
+        ..Default::default()
+    }];
+    if ctx.get_status_change(0, &mut pnp_probe).is_ok() {
+        pnp_known_state = pnp_probe[0].dw_event_state & !SCARD_STATE_CHANGED;
+    }
+
+    let mut unchanged_wakeups: u32 = 0;
+    loop {
+        if !INITIALIZED.load(Ordering::SeqCst) {
+            return CKR_CRYPTOKI_NOT_INITIALIZED;
+        }
+
+        let reader_cstrs: Vec<CString> = current_snap
+            .entries
+            .iter()
+            .filter_map(|e| CString::new(e.name.as_str()).ok())
+            .collect();
+
+        let mut watch_states = Vec::with_capacity(1 + reader_cstrs.len());
+        watch_states.push(ScardReaderState {
+            sz_reader: pnp_cstr.as_ptr(),
+            dw_current_state: pnp_known_state,
+            ..Default::default()
+        });
+        for (c_name, &raw_st) in reader_cstrs.iter().zip(current_raw_states.iter()) {
+            watch_states.push(ScardReaderState {
+                sz_reader: c_name.as_ptr(),
+                dw_current_state: raw_st,
+                ..Default::default()
+            });
+        }
+
+        match ctx.get_status_change(SCARD_INFINITE, &mut watch_states) {
+            Ok(()) => {
+                pnp_known_state = watch_states[0].dw_event_state & !SCARD_STATE_CHANGED;
+                if !INITIALIZED.load(Ordering::SeqCst) {
+                    return CKR_CRYPTOKI_NOT_INITIALIZED;
+                }
+                let (next_snap, next_raw) = collect_slot_snapshot(&ctx);
+                if next_snap != baseline {
+                    if let Ok(mut guard) = LAST_SLOT_SNAPSHOT.lock() {
+                        *guard = Some(next_snap);
+                    }
+                    invalidate_cached_token_state();
+                    unsafe {
+                        *pSlot = 0;
+                    }
+                    return CKR_OK;
+                }
+                current_snap = next_snap;
+                current_raw_states = next_raw;
+                unchanged_wakeups = unchanged_wakeups.saturating_add(1);
+                if unchanged_wakeups > 3 {
+                    std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            Err(SCARD_E_TIMEOUT) => {
+                unchanged_wakeups = 0;
+                if !INITIALIZED.load(Ordering::SeqCst) {
+                    return CKR_CRYPTOKI_NOT_INITIALIZED;
+                }
+            }
+            Err(_) => {
+                return if !INITIALIZED.load(Ordering::SeqCst) {
+                    CKR_CRYPTOKI_NOT_INITIALIZED
+                } else {
+                    CKR_FUNCTION_FAILED
+                };
+            }
+        }
+    }
 }
 
 #[unsafe(no_mangle)]

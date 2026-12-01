@@ -6,7 +6,7 @@ use smartcard_driver::pkcs11::objects::ObjectStore;
 use smartcard_driver::pkcs11::types::*;
 use smartcard_driver::pkcs11::{
     C_Digest, C_DigestInit, C_Finalize, C_GenerateRandom, C_GetFunctionList, C_GetInfo,
-    C_GetMechanismList, C_Initialize,
+    C_GetMechanismList, C_Initialize, C_WaitForSlotEvent,
 };
 
 #[test]
@@ -267,7 +267,36 @@ fn test_pkcs11_cryptoki_function_list_and_lifecycle() {
         assert_eq!(fns.version.minor, 40);
         assert_eq!(std::mem::size_of::<CK_FUNCTION_LIST>(), 69 * std::mem::size_of::<usize>());
 
+        let mut slot_id: CK_SLOT_ID = 99;
+        assert_eq!(
+            C_WaitForSlotEvent(CKF_DONT_BLOCK, &mut slot_id, std::ptr::null_mut()),
+            CKR_CRYPTOKI_NOT_INITIALIZED
+        );
+
         assert_eq!(C_Initialize(std::ptr::null_mut()), CKR_OK);
+
+        assert_eq!(
+            C_WaitForSlotEvent(CKF_DONT_BLOCK, std::ptr::null_mut(), std::ptr::null_mut()),
+            CKR_ARGUMENTS_BAD
+        );
+        assert_eq!(
+            C_WaitForSlotEvent(
+                CKF_DONT_BLOCK,
+                &mut slot_id,
+                (&mut slot_id as *mut CK_SLOT_ID) as *mut std::ffi::c_void,
+            ),
+            CKR_ARGUMENTS_BAD
+        );
+        assert_eq!(
+            C_WaitForSlotEvent(0xFF, &mut slot_id, std::ptr::null_mut()),
+            CKR_ARGUMENTS_BAD
+        );
+        let wait_rv = C_WaitForSlotEvent(CKF_DONT_BLOCK, &mut slot_id, std::ptr::null_mut());
+        assert!(
+            wait_rv == CKR_NO_EVENT || wait_rv == CKR_FUNCTION_FAILED || wait_rv == CKR_OK,
+            "Valore inatteso da C_WaitForSlotEvent(CKF_DONT_BLOCK): 0x{:08X}",
+            wait_rv
+        );
 
         let mut info: CK_INFO = std::mem::zeroed();
         assert_eq!(C_GetInfo(&mut info), CKR_OK);
@@ -307,7 +336,26 @@ fn test_pkcs11_cryptoki_function_list_and_lifecycle() {
         assert_eq!(C_GenerateRandom(0, std::ptr::null_mut(), 16), CKR_ARGUMENTS_BAD);
 
         assert_eq!(C_Finalize(std::ptr::null_mut()), CKR_OK);
+        assert_eq!(
+            C_WaitForSlotEvent(CKF_DONT_BLOCK, &mut slot_id, std::ptr::null_mut()),
+            CKR_CRYPTOKI_NOT_INITIALIZED
+        );
     }
+}
+
+#[test]
+fn test_pcsc_reader_state_abi() {
+    use smartcard_driver::pcsc::{ScardReaderState, MAX_ATR_SIZE, SCARD_STATE_UNAWARE};
+
+    let state = ScardReaderState::default();
+    assert!(state.sz_reader.is_null());
+    assert!(state.pv_user_data.is_null());
+    assert_eq!(state.dw_current_state, SCARD_STATE_UNAWARE);
+    assert_eq!(state.rgb_atr.len(), MAX_ATR_SIZE);
+    assert_eq!(MAX_ATR_SIZE, 33);
+    assert_eq!(std::mem::offset_of!(ScardReaderState, rgb_atr), 5 * std::mem::size_of::<usize>());
+    #[cfg(target_pointer_width = "64")]
+    assert_eq!(std::mem::size_of::<ScardReaderState>(), 80);
 }
 
 #[test]

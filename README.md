@@ -8,9 +8,9 @@ It provides full hardware and system-wide PKCS#11 support (`p11-kit`, Chrome/Chr
 
 ## Features
 
-- **Zero Compile-Time PC/SC Link Dependency**: Dynamically loads `libpcsclite.so.1` at runtime via `dlopen`/`dlsym` (`SCARD_SCOPE_SYSTEM` with automatic fallback to `SCARD_SCOPE_USER`) and wraps connections in exclusive PC/SC transactions (`SCardBeginTransaction` / `SCardEndTransaction`).
+- **Zero Compile-Time PC/SC Link Dependency**: Dynamically loads `libpcsclite.so.1` at runtime via `dlopen`/`dlsym` (`SCARD_SCOPE_SYSTEM` with automatic fallback to `SCARD_SCOPE_USER`), wraps card connections in exclusive PC/SC transactions (`SCardBeginTransaction` / `SCardEndTransaction`), and supports event-driven hotplug/card monitoring via `SCardGetStatusChange` & `SCardCancel`.
 - **Full OASIS Cryptoki v2.40 PKCS#11 Module (`cdylib`)**: Exports the complete 68-function `CK_FUNCTION_LIST` table:
-  - Slot & token discovery (`C_GetSlotList`, `C_GetSlotInfo`, `C_GetTokenInfo`, `C_GetMechanismList`, `C_GetMechanismInfo`)
+  - Slot, event & token discovery (`C_GetSlotList`, `C_GetSlotInfo`, `C_GetTokenInfo`, `C_WaitForSlotEvent` with `CKF_DONT_BLOCK` / blocking PC/SC events, `C_GetMechanismList`, `C_GetMechanismInfo`)
   - Session lifecycle & PIN/PUK authentication (`C_OpenSession`, `C_CloseSession`, `C_CloseAllSessions`, `C_GetSessionInfo`, `C_Login` for `CKU_USER` / `CKU_SO` / `CKU_CONTEXT_SPECIFIC`, `C_Logout`, `C_SetPIN`, `C_InitPIN`)
   - Pure-Rust DER ASN.1 X.509 parser (`ParsedCertificate`) exposing `Firma Qualificata` & `CNS0` certificates, public/private RSA keys, and CNS `CKO_DATA` objects (`PDATA`, `ATR_HEX`, `EF_DATI_PERSONALI`, `EF_DATI_AGGIUNTIVI`, `EF_DATI_VARIABILI`) via `C_FindObjects*` and `C_GetAttributeValue`
   - Hardware signing (`C_SignInit`, `C_Sign`, `C_SignUpdate`, `C_SignFinal`, `C_DecryptInit`, `C_Decrypt`) supporting `CKM_RSA_PKCS`, `CKM_RSA_X_509`, `CKM_SHA{1,256,384,512}_RSA_PKCS`, and `CKM_*RSA_PKCS_PSS`
@@ -63,7 +63,7 @@ Build outputs:
 
 ```bash
 ./scripts/build-deb.sh
-sudo dpkg -i ate-pkcs11_0.1.0_amd64.deb
+sudo dpkg -i ate-pkcs11_0.2.0_amd64.deb
 ```
 
 The generated `ate-pkcs11` package (also declaring `Provides: smartcard-driver`) installs:

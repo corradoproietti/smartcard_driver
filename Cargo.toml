@@ -1,6 +1,6 @@
 [package]
 name = "smartcard_driver"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 authors = ["Smart Card Suite Maintainers"]
 description = "Modern Rust smart card driver, full Cryptoki v2.40 PKCS#11 module, and CLI for Modello ATe and CNS smart cards (COSMO v7/v9, CMD-1, CMD-2, CMCC)"

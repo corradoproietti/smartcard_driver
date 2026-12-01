@@ -28,6 +28,50 @@ pub const SCARD_RESET_CARD: c_ulong = 1;
 pub const SCARD_UNPOWER_CARD: c_ulong = 2;
 
 pub const SCARD_S_SUCCESS: c_ulong = 0;
+pub const SCARD_E_CANCELLED: c_ulong = 0x80100002;
+pub const SCARD_E_TIMEOUT: c_ulong = 0x8010000A;
+pub const SCARD_E_NO_SERVICE: c_ulong = 0x8010001D;
+pub const SCARD_E_SERVICE_STOPPED: c_ulong = 0x8010001E;
+pub const SCARD_E_NO_READERS_AVAILABLE: c_ulong = 0x8010002E;
+
+pub const MAX_ATR_SIZE: usize = 33;
+pub const SCARD_INFINITE: c_ulong = 0xFFFFFFFF;
+
+pub const SCARD_STATE_UNAWARE: c_ulong = 0x0000;
+pub const SCARD_STATE_IGNORE: c_ulong = 0x0001;
+pub const SCARD_STATE_CHANGED: c_ulong = 0x0002;
+pub const SCARD_STATE_UNKNOWN: c_ulong = 0x0004;
+pub const SCARD_STATE_UNAVAILABLE: c_ulong = 0x0008;
+pub const SCARD_STATE_EMPTY: c_ulong = 0x0010;
+pub const SCARD_STATE_PRESENT: c_ulong = 0x0020;
+pub const SCARD_STATE_MUTE: c_ulong = 0x0200;
+
+/// Pseudo-reader PnP di pcsc-lite per notificare collegamento/scollegamento lettori USB.
+pub const SCARD_PNP_NOTIFICATION: &str = "\\\\?PnP?\\Notification";
+
+#[repr(C)]
+#[derive(Debug, Copy, Clone)]
+pub struct ScardReaderState {
+    pub sz_reader: *const c_char,
+    pub pv_user_data: *mut c_void,
+    pub dw_current_state: c_ulong,
+    pub dw_event_state: c_ulong,
+    pub cb_atr: c_ulong,
+    pub rgb_atr: [u8; MAX_ATR_SIZE],
+}
+
+impl Default for ScardReaderState {
+    fn default() -> Self {
+        Self {
+            sz_reader: std::ptr::null(),
+            pv_user_data: std::ptr::null_mut(),
+            dw_current_state: SCARD_STATE_UNAWARE,
+            dw_event_state: 0,
+            cb_atr: 0,
+            rgb_atr: [0u8; MAX_ATR_SIZE],
+        }
+    }
+}
 
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
@@ -122,6 +166,15 @@ type FnStatus = unsafe extern "C" fn(
     pcb_atr_len: *mut c_ulong,
 ) -> c_ulong;
 
+type FnGetStatusChange = unsafe extern "C" fn(
+    h_context: c_ulong,
+    dw_timeout: c_ulong,
+    rg_reader_states: *mut ScardReaderState,
+    c_readers: c_ulong,
+) -> c_ulong;
+
+type FnCancel = unsafe extern "C" fn(h_context: c_ulong) -> c_ulong;
+
 struct PcscLib {
     _handle: *mut c_void,
     scard_establish_context: FnEstablishContext,
@@ -133,6 +186,8 @@ struct PcscLib {
     scard_end_transaction: FnEndTransaction,
     scard_transmit: FnTransmit,
     scard_status: FnStatus,
+    scard_get_status_change: FnGetStatusChange,
+    scard_cancel: FnCancel,
 }
 
 unsafe impl Send for PcscLib {}
@@ -185,6 +240,8 @@ impl PcscLib {
                 scard_end_transaction: load_sym(handle, "SCardEndTransaction")?,
                 scard_transmit: load_sym(handle, "SCardTransmit")?,
                 scard_status: load_sym(handle, "SCardStatus")?,
+                scard_get_status_change: load_sym(handle, "SCardGetStatusChange")?,
+                scard_cancel: load_sym(handle, "SCardCancel")?,
             })
         }
     }
@@ -333,6 +390,55 @@ impl PcscContext {
             protocol: active_proto,
             reader_name: reader_name.to_string(),
         })
+    }
+
+    /// Restituisce l'handle grezzo PC/SC per consentire SCardCancel da un altro thread.
+    pub fn raw_handle(&self) -> c_ulong {
+        self.handle
+    }
+
+    /// Attende un cambiamento di stato sui lettori/carte tramite SCardGetStatusChange.
+    pub fn get_status_change(
+        &self,
+        timeout_ms: c_ulong,
+        states: &mut [ScardReaderState],
+    ) -> Result<(), c_ulong> {
+        if states.is_empty() {
+            return Ok(());
+        }
+        let lib = get_pcsc().map_err(|_| SCARD_E_NO_SERVICE)?;
+        let res = unsafe {
+            (lib.scard_get_status_change)(
+                self.handle,
+                timeout_ms,
+                states.as_mut_ptr(),
+                states.len() as c_ulong,
+            )
+        };
+        if res == SCARD_S_SUCCESS {
+            Ok(())
+        } else {
+            Err(res)
+        }
+    }
+
+    /// Annulla un eventuale SCardGetStatusChange bloccante su questo contesto.
+    pub fn cancel(&self) -> Result<(), c_ulong> {
+        cancel_context_handle(self.handle)
+    }
+}
+
+/// Annulla un SCardGetStatusChange bloccante usando il relativo SCARDCONTEXT grezzo.
+pub fn cancel_context_handle(handle: c_ulong) -> Result<(), c_ulong> {
+    if handle == 0 {
+        return Ok(());
+    }
+    let lib = get_pcsc().map_err(|_| SCARD_E_NO_SERVICE)?;
+    let res = unsafe { (lib.scard_cancel)(handle) };
+    if res == SCARD_S_SUCCESS {
+        Ok(())
+    } else {
+        Err(res)
     }
 }
 

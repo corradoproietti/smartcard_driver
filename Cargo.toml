@@ -1,0 +1,19 @@
+[package]
+name = "smartcard_driver"
+version = "0.1.0"
+edition = "2024"
+authors = ["Smart Card Suite Maintainers"]
+description = "Modern Rust smart card driver and PKCS#11 middleware for Modello ATe and CNS smart cards (CMD-1, CMD-2, CMCC)"
+
+[lib]
+name = "smartcard_driver"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "smartcard-tool"
+path = "src/main.rs"
+
+[dependencies]
+des = "0.9.0"
+env_logger = "0.11.11"
+log = "0.4.34"

@@ -29,10 +29,15 @@ pub const SCARD_UNPOWER_CARD: c_ulong = 2;
 
 pub const SCARD_S_SUCCESS: c_ulong = 0;
 pub const SCARD_E_CANCELLED: c_ulong = 0x80100002;
+pub const SCARD_E_UNKNOWN_READER: c_ulong = 0x80100009;
 pub const SCARD_E_TIMEOUT: c_ulong = 0x8010000A;
+pub const SCARD_E_NO_SMARTCARD: c_ulong = 0x8010000C;
+pub const SCARD_E_READER_UNAVAILABLE: c_ulong = 0x80100017;
 pub const SCARD_E_NO_SERVICE: c_ulong = 0x8010001D;
 pub const SCARD_E_SERVICE_STOPPED: c_ulong = 0x8010001E;
 pub const SCARD_E_NO_READERS_AVAILABLE: c_ulong = 0x8010002E;
+pub const SCARD_W_RESET_CARD: c_ulong = 0x80100068;
+pub const SCARD_W_REMOVED_CARD: c_ulong = 0x80100069;
 
 pub const MAX_ATR_SIZE: usize = 33;
 pub const SCARD_INFINITE: c_ulong = 0xFFFFFFFF;
@@ -114,6 +119,42 @@ impl fmt::Display for PcscError {
 }
 
 impl std::error::Error for PcscError {}
+
+impl PcscError {
+    /// Restituisce `true` se l'errore PC/SC indica un lettore o il demone `pcscd`
+    /// momentaneamente non disponibile (es. ri-enumerazione USB dopo standby S3).
+    /// Esclude esplicitamente lo slot presente ma vuoto (`SCARD_E_NO_SMARTCARD`).
+    pub fn is_transient_reader_error(&self) -> bool {
+        match self {
+            PcscError::NoReadersFound => true,
+            PcscError::EstablishContextFailed(code) => {
+                matches!(*code, SCARD_E_NO_SERVICE | SCARD_E_SERVICE_STOPPED)
+            }
+            PcscError::ListReadersFailed(code) => matches!(
+                *code,
+                SCARD_E_NO_READERS_AVAILABLE | SCARD_E_NO_SERVICE | SCARD_E_SERVICE_STOPPED
+            ),
+            PcscError::ConnectFailed(code) => matches!(
+                *code,
+                SCARD_E_UNKNOWN_READER
+                    | SCARD_E_READER_UNAVAILABLE
+                    | SCARD_E_NO_READERS_AVAILABLE
+                    | SCARD_E_NO_SERVICE
+                    | SCARD_E_SERVICE_STOPPED
+            ),
+            _ => false,
+        }
+    }
+
+    /// Restituisce `true` se il lettore è raggiungibile ma non contiene una smart card inserita.
+    pub fn is_no_card_error(&self) -> bool {
+        matches!(
+            self,
+            PcscError::ConnectFailed(code)
+                if matches!(*code, SCARD_E_NO_SMARTCARD | SCARD_W_REMOVED_CARD)
+        )
+    }
+}
 
 type FnEstablishContext = unsafe extern "C" fn(
     dw_scope: c_ulong,
@@ -688,5 +729,25 @@ impl Drop for CardConnection {
                 (lib.scard_disconnect)(self.card_handle, SCARD_LEAVE_CARD);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_transient_reader_error_classification() {
+        assert!(PcscError::NoReadersFound.is_transient_reader_error());
+        assert!(PcscError::ListReadersFailed(SCARD_E_NO_READERS_AVAILABLE).is_transient_reader_error());
+        assert!(PcscError::ConnectFailed(SCARD_E_UNKNOWN_READER).is_transient_reader_error());
+        assert!(PcscError::ConnectFailed(SCARD_E_READER_UNAVAILABLE).is_transient_reader_error());
+        assert!(PcscError::EstablishContextFailed(SCARD_E_NO_SERVICE).is_transient_reader_error());
+
+        // Lettore presente ma senza carta: non deve mai triggerare attese/retry
+        assert!(!PcscError::ConnectFailed(SCARD_E_NO_SMARTCARD).is_transient_reader_error());
+        assert!(!PcscError::ConnectFailed(SCARD_W_REMOVED_CARD).is_transient_reader_error());
+        assert!(PcscError::ConnectFailed(SCARD_E_NO_SMARTCARD).is_no_card_error());
+        assert!(PcscError::ConnectFailed(SCARD_W_REMOVED_CARD).is_no_card_error());
     }
 }

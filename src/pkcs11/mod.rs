@@ -20,10 +20,14 @@ use self::types::*;
 use crate::card::{detect_card_model, PinType};
 use crate::crypto::asn1::ParsedCertificate;
 use crate::pcsc::{
-    cancel_context_handle, PcscContext, ScardReaderState, MAX_ATR_SIZE, SCARD_E_TIMEOUT,
-    SCARD_INFINITE, SCARD_PNP_NOTIFICATION, SCARD_STATE_CHANGED, SCARD_STATE_PRESENT,
-    SCARD_STATE_UNAWARE,
+    cancel_context_handle, CardConnection, PcscContext, PcscError, ScardReaderState, MAX_ATR_SIZE,
+    SCARD_E_TIMEOUT, SCARD_INFINITE, SCARD_PNP_NOTIFICATION, SCARD_STATE_CHANGED,
+    SCARD_STATE_PRESENT, SCARD_STATE_UNAWARE,
 };
+
+/// Finestra massima di attesa per la ri-enumerazione USB del lettore smart card dopo standby S3.
+const PCSC_RESUME_WAIT: Duration = Duration::from_millis(1800);
+const PCSC_RETRY_INTERVAL: Duration = Duration::from_millis(150);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct ReaderStateEntry {
@@ -144,34 +148,92 @@ fn refresh_slot_snapshot_baseline() {
     }
 }
 
-fn init_token_objects() {
-    let pcsc_ctx = match PcscContext::establish() {
-        Ok(c) => c,
-        Err(e) => {
-            warn!("Impossibile connettersi a PC/SC per caricare i certificati: {}", e);
-            return;
-        }
-    };
+/// Tenta di connettersi al primo lettore PC/SC disponibile, ritentando solo su errori transitori
+/// del lettore (es. `SCARD_E_UNKNOWN_READER` / `SCARD_E_NO_READERS_AVAILABLE` al rientro da S3).
+/// Se il lettore è presente ma vuoto (`SCARD_E_NO_SMARTCARD`), esce immediatamente senza attendere.
+fn connect_first_reader(
+    max_wait: Duration,
+    retry_on_no_readers: bool,
+) -> Result<(PcscContext, String, CardConnection), PcscError> {
+    let deadline = Instant::now() + max_wait;
+    let mut allow_no_readers_retry = retry_on_no_readers;
 
-    let readers = match pcsc_ctx.list_readers() {
-        Ok(r) if !r.is_empty() => r,
-        _ => {
-            warn!("Nessun lettore smart card collegato al momento dell'inizializzazione");
-            return;
-        }
-    };
+    loop {
+        let ctx = match PcscContext::establish() {
+            Ok(c) => c,
+            Err(e)
+                if allow_no_readers_retry
+                    && e.is_transient_reader_error()
+                    && Instant::now() < deadline =>
+            {
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(PCSC_RETRY_INTERVAL.min(remaining));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
 
-    if let Ok(mut rn) = READER_NAME.write() {
-        *rn = readers[0].clone();
+        let readers = match ctx.list_readers() {
+            Ok(r) if !r.is_empty() => r,
+            Ok(_) => {
+                if allow_no_readers_retry && Instant::now() < deadline {
+                    drop(ctx);
+                    let remaining = deadline.saturating_duration_since(Instant::now());
+                    std::thread::sleep(PCSC_RETRY_INTERVAL.min(remaining));
+                    continue;
+                }
+                return Err(PcscError::NoReadersFound);
+            }
+            Err(e)
+                if allow_no_readers_retry
+                    && e.is_transient_reader_error()
+                    && Instant::now() < deadline =>
+            {
+                drop(ctx);
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(PCSC_RETRY_INTERVAL.min(remaining));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+
+        let reader_name = readers[0].clone();
+        if let Ok(mut rn) = READER_NAME.write() {
+            *rn = reader_name.clone();
+        }
+
+        match ctx.connect(&reader_name) {
+            Ok(conn) => return Ok((ctx, reader_name, conn)),
+            Err(e) if e.is_transient_reader_error() && Instant::now() < deadline => {
+                // Il lettore risultava in lista ma è stato rimosso/resettato durante SCardConnect:
+                // abilita il retry anche su assenza temporanea dei lettori fino al completamento del resume USB.
+                warn!(
+                    "Lettore '{}' temporaneamente non disponibile ({}); attendo ri-enumerazione USB...",
+                    reader_name, e
+                );
+                allow_no_readers_retry = true;
+                drop(ctx);
+                let remaining = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(PCSC_RETRY_INTERVAL.min(remaining));
+            }
+            Err(e) => return Err(e),
+        }
     }
+}
 
-    let conn = match pcsc_ctx.connect(&readers[0]) {
-        Ok(c) => c,
+fn init_token_objects_internal(retry_on_no_readers: bool) {
+    let (_pcsc_ctx, reader_name, conn) = match connect_first_reader(PCSC_RESUME_WAIT, retry_on_no_readers) {
+        Ok(res) => res,
+        Err(e) if e.is_no_card_error() => {
+            info!("Lettore smart card pronto ma nessuna carta inserita al momento dell'inizializzazione");
+            return;
+        }
         Err(e) => {
-            warn!("Impossibile connettersi al lettore '{}': {}", readers[0], e);
+            warn!("Impossibile inizializzare il token PC/SC: {}", e);
             return;
         }
     };
+    let _ = reader_name;
 
     let atr = conn.get_atr().unwrap_or_default();
     let atr_hex = atr.iter().map(|b| format!("{:02X}", b)).collect::<Vec<_>>().join(" ");
@@ -241,6 +303,13 @@ fn init_token_objects() {
         }
         info!("Oggetti crittografici e anagrafici PKCS#11 inizializzati nel token virtuale.");
     }
+    if let Ok(mut guard) = LAST_PRESENT_CHECK.lock() {
+        *guard = Some(Instant::now());
+    }
+}
+
+fn init_token_objects() {
+    init_token_objects_internal(false);
 }
 
 pub fn has_reader_connected() -> bool {
@@ -276,28 +345,7 @@ pub fn is_token_present() -> bool {
         }
     }
 
-    let pcsc_ctx = match PcscContext::establish() {
-        Ok(c) => c,
-        Err(_) => {
-            if let Ok(mut guard) = LAST_PRESENT_CHECK.lock() {
-                *guard = None;
-            }
-            return false;
-        }
-    };
-    let readers = match pcsc_ctx.list_readers() {
-        Ok(r) if !r.is_empty() => r,
-        _ => {
-            if let Ok(mut guard) = LAST_PRESENT_CHECK.lock() {
-                *guard = None;
-            }
-            return false;
-        }
-    };
-    if let Ok(mut rn) = READER_NAME.write() {
-        *rn = readers[0].clone();
-    }
-    if let Ok(conn) = pcsc_ctx.connect(&readers[0]) {
+    if let Ok((_pcsc_ctx, _reader_name, conn)) = connect_first_reader(PCSC_RESUME_WAIT, false) {
         if let Ok(atr) = conn.get_atr() {
             let model = detect_card_model(&atr);
             if let Ok(mut tm) = TOKEN_MODEL.write() {
@@ -367,7 +415,7 @@ pub unsafe extern "C" fn C_Initialize(_pInitArgs: *mut c_void) -> CK_RV {
         return CKR_CRYPTOKI_ALREADY_INITIALIZED;
     }
 
-    init_token_objects();
+    init_token_objects_internal(true);
     refresh_slot_snapshot_baseline();
     CKR_OK
 }

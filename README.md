@@ -63,7 +63,7 @@ Build outputs:
 
 ```bash
 ./scripts/build-deb.sh
-sudo dpkg -i ate-pkcs11_0.2.0_amd64.deb
+sudo dpkg -i ate-pkcs11_0.2.1_amd64.deb
 ```
 
 The generated `ate-pkcs11` package (also declaring `Provides: smartcard-driver`) installs:
